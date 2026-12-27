@@ -6,7 +6,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-BASE_URL = "https://" + "api.india.delta.exchange/v2/history/candles"
+BASE_URL = "https://" + "api.delta.exchange/v2/history/candles"
 TELEGRAM_TOKEN = "9098815488:AAH4yvFXIbgiYdhZNXrwHuO9p200KyRiu9o"
 PERSONAL_CHAT_ID = "8417082908"
 GROUP_CHAT_ID = "-5600531740"
