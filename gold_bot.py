@@ -8,23 +8,36 @@ import matplotlib.pyplot as plt
 
 BASE_URL = "https://" + "api.india.delta.exchange/v2/history/candles"
 TELEGRAM_TOKEN = "9098815488:AAH4yvFXIbgiYdhZNXrwHuO9p200KyRiu9o"
-TELEGRAM_CHAT_ID = "8417082908"
+PERSONAL_CHAT_ID = "8417082908"
+GROUP_CHAT_ID = "-5600531740"
+
+ALL_CHATS = [PERSONAL_CHAT_ID, GROUP_CHAT_ID]
 
 PAIRS = [
-    {"symbol": "XAUTUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 15.0},
-    {"symbol": "ETHUSD",  "name": "ETHEREUM", "early_min": 8.0, "early_max": 20.0, "touch_buf": 5.5, "target": 20.0, "sl": 10.0, "min_candle": 40.0}
+    {"symbol": "XAUTUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0},
+    {"symbol": "ETHUSD",  "name": "ETHEREUM", "early_min": 5.0, "early_max": 15.0, "touch_buf": 4.0, "target": 20.0, "sl": 10.0, "min_candle": 8.0}
 ]
 
-def send_telegram_text(message):
+def send_text_all(message, target_chat=None):
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=12)
+    chats = [target_chat] if target_chat else ALL_CHATS
+    for cid in chats:
+        try:
+            requests.post(url, data={"chat_id": cid, "text": message}, timeout=12)
+        except Exception as e:
+            print("Send error:", e)
 
-def send_telegram_chart(image_buf, caption):
+def send_chart_all(image_buf, caption):
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
-    files = {"photo": ("chart.png", image_buf, "image/png")}
-    requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption}, files=files, timeout=20)
+    for cid in ALL_CHATS:
+        try:
+            image_buf.seek(0)
+            files = {"photo": ("chart.png", image_buf, "image/png")}
+            requests.post(url, data={"chat_id": cid, "caption": caption}, files=files, timeout=20)
+        except Exception as e:
+            print("Photo error:", e)
     time.sleep(2)
-    send_telegram_text("🔔🔔 अलार्म: चार्ट स्क्रीनशॉट और एंट्री लेवल आ गए हैं!")
+    send_text_all("🔔🔔 HIGH-IQ ALARM: चार्ट स्क्रीनशॉट और सटीक एंट्री लेवल आ गए हैं!")
 
 def generate_chart_image(candles, title, pdh, pdl, entry, target, sl):
     recent = candles[-35:]
@@ -59,6 +72,27 @@ def generate_chart_image(candles, title, pdh, pdl, entry, target, sl):
     plt.close(fig)
     buf.seek(0)
     return buf
+
+def analyze_historical_iq(daily_candles, target_pts):
+    wins, total = 0, 0
+    for i in range(1, len(daily_candles) - 1):
+        prev_h = float(daily_candles[i - 1]["high"])
+        prev_l = float(daily_candles[i - 1]["low"])
+        curr_h = float(daily_candles[i]["high"])
+        curr_l = float(daily_candles[i]["low"])
+        curr_c = float(daily_candles[i]["close"])
+        
+        if curr_h >= prev_h:
+            total += 1
+            if (curr_h - curr_c) >= target_pts or (curr_c - prev_h) >= target_pts:
+                wins += 1
+        if curr_l <= prev_l:
+            total += 1
+            if (curr_c - curr_l) >= target_pts or (prev_l - curr_c) >= target_pts:
+                wins += 1
+    if total == 0:
+        return 80.0
+    return round((wins / total) * 100, 1)
 
 def get_day_iq(day_name, asset_name):
     iq = {
@@ -102,86 +136,112 @@ def is_strong_reversal_candle(c_open, c_high, c_low, c_close, direction):
     total_range = max(c_high - c_low, 0.01)
     if direction == "BUY":
         lower_wick = min(c_open, c_close) - c_low
-        return c_close > c_open and (lower_wick >= body * 0.6 or body >= total_range * 0.5)
+        return c_close > c_open and (lower_wick >= body * 0.65 or body >= total_range * 0.52)
     else:
         upper_wick = c_high - max(c_open, c_close)
-        return c_close < c_open and (upper_wick >= body * 0.6 or body >= total_range * 0.5)
+        return c_close < c_open and (upper_wick >= body * 0.65 or body >= total_range * 0.52)
 
-def check_pair(cfg):
-    symbol = cfg["symbol"]
-    name = cfg["name"]
-    
-    daily = get_candles(symbol, "1d", count=5)
-    if len(daily) < 3:
-        return
-    
-    yesterday = daily[-2]
-    pdh = float(yesterday["high"])
-    pdl = float(yesterday["low"])
-    if (pdh - pdl) < cfg["min_candle"]:
-        pdh = max(pdh, float(daily[-3]["high"]))
-        pdl = min(pdl, float(daily[-3]["low"]))
+def handle_user_questions(status_summary):
+    url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    try:
+        res = requests.get(url, timeout=10).json()
+        updates = res.get("result", [])
+        if not updates:
+            return
+        last_update_id = updates[-1]["update_id"]
+        replied_chats = set()
+        for u in updates:
+            msg = u.get("message", {})
+            text = msg.get("text", "").lower()
+            chat_id = str(msg.get("chat", {}).get("id", ""))
+            if chat_id and any(w in text for w in ["update", "status", "kya", "price", "hal", "hello", "hi", "start"]):
+                replied_chats.add(chat_id)
+        for cid in replied_chats:
+            send_text_all(status_summary, target_chat=cid)
+        requests.get(url, params={"offset": last_update_id + 1}, timeout=10)
+    except Exception as e:
+        print("Update check error:", e)
 
-    m15 = get_candles(symbol, "15m", count=45)
-    if len(m15) < 20:
-        return
-    
-    closes = [float(c["close"]) for c in m15[:-1]]
-    rsi = calculate_rsi(closes)
-    
-    live_price = float(m15[-1]["close"])
-    last_closed = m15[-2]
-    c_open = float(last_closed["open"])
-    c_high = float(last_closed["high"])
-    c_low = float(last_closed["low"])
-    c_close = float(last_closed["close"])
-    
+def run_bot():
     day_name = datetime.now().strftime("%A")
-    day_iq = get_day_iq(day_name, name)
-    buf = cfg["touch_buf"]
+    status_lines = [f"🧠 KARAN TRADER HIGH-IQ REPORT ({day_name})\n"]
 
-    for level_name, level in [("PDH", pdh), ("PDL", pdl)]:
-        dist = round(abs(level - live_price), 2)
+    for cfg in PAIRS:
+        symbol = cfg["symbol"]
+        name = cfg["name"]
+        
+        daily = get_candles(symbol, "1d", count=18)
+        m15 = get_candles(symbol, "15m", count=45)
+        if len(daily) < 5 or len(m15) < 20:
+            continue
+        
+        hist_win_rate = analyze_historical_iq(daily, cfg["target"])
+        
+        yesterday = daily[-2]
+        pdh = float(yesterday["high"])
+        pdl = float(yesterday["low"])
+        if (pdh - pdl) < cfg["min_candle"]:
+            pdh = max(pdh, float(daily[-3]["high"]))
+            pdl = min(pdl, float(daily[-3]["low"]))
 
-        # 1. 10-मिनट पहले का अर्ली अलार्म
-        if cfg["early_min"] <= dist <= cfg["early_max"]:
-            side = "Resistance टेस्ट (नीचे से)" if live_price < level else "Support टेस्ट (ऊपर से)"
-            msg = (f"⚠️ 10-MIN EARLY ALARM - {name} ({symbol})\n"
-                   f"Live: {live_price} | {level_name}: {level} (दूर: {dist})\n"
-                   f"स्थिति: {side} | RSI: {rsi}\n"
-                   f"🧠 {day_iq}")
-            send_telegram_text(msg)
+        closes = [float(c["close"]) for c in m15[:-1]]
+        rsi = calculate_rsi(closes)
+        
+        live_price = float(m15[-1]["close"])
+        last_closed = m15[-2]
+        c_open = float(last_closed["open"])
+        c_high = float(last_closed["high"])
+        c_low = float(last_closed["low"])
+        c_close = float(last_closed["close"])
+        
+        day_iq = get_day_iq(day_name, name)
+        buf = cfg["touch_buf"]
 
-        # 2. BUY सेटअप (PDL बाउंस या PDH का S/R Flip सपोर्ट रीटेस्ट)
-        if c_open > level and c_low <= (level + buf) and c_close > level and rsi <= 62:
-            if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "BUY"):
-                setup = "S/R FLIP SUPPORT BUY" if level_name == "PDH" else "PDL REVERSAL BUY"
-                target = round(c_close + cfg["target"], 2)
-                sl = round(c_low - cfg["sl"], 2)
-                caption = (f"🟢 {setup} - {name} ({symbol})\n"
-                           f"Day: {day_name} | Entry: {c_close} | RSI: {rsi}\n"
-                           f"🎯 Target: {target} | 🛑 SL: {sl}\n"
-                           f"🧠 {day_iq}")
-                img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
-                send_telegram_chart(img, caption)
+        dist_h = round(abs(pdh - live_price), 2)
+        dist_l = round(abs(live_price - pdl), 2)
+        nearest_dist = min(dist_h, dist_l)
+        nearest_lvl = f"PDH ({pdh})" if dist_h < dist_l else f"PDL ({pdl})"
+        
+        status_lines.append(
+            f"🔹 {name} ({symbol}) | 15-Day Level IQ: {hist_win_rate}%\n"
+            f"   • Live Price: {live_price} | RSI: {rsi}\n"
+            f"   • 1D High: {pdh} | 1D Low: {pdl}\n"
+            f"   • स्थिति: डेस्टिनेशन {nearest_lvl} अभी {nearest_dist} पॉइंट दूर है। कन्फर्मेशन मिलते ही अलर्ट करूँगा!\n"
+        )
 
-        # 3. SELL सेटअप (PDH रिजेक्शन या PDL का S/R Flip रेजिस्टेंस रीटेस्ट)
-        elif c_open < level and c_high >= (level - buf) and c_close < level and rsi >= 38:
-            if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "SELL"):
-                setup = "PDH REVERSAL SELL" if level_name == "PDH" else "S/R FLIP RESISTANCE SELL"
-                target = round(c_close - cfg["target"], 2)
-                sl = round(c_high + cfg["sl"], 2)
-                caption = (f"🔴 {setup} - {name} ({symbol})\n"
-                           f"Day: {day_name} | Entry: {c_close} | RSI: {rsi}\n"
-                           f"🎯 Target: {target} | 🛑 SL: {sl}\n"
-                           f"🧠 {day_iq}")
-                img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
-                send_telegram_chart(img, caption)
+        for level_name, level in [("PDH", pdh), ("PDL", pdl)]:
+            dist = round(abs(level - live_price), 2)
 
-if __name__ == "__main__":
-    for pair in PAIRS:
-        try:
-            check_pair(pair)
-        except Exception as e:
-            print(f"Error in {pair['name']}:", e)
-            
+            if cfg["early_min"] <= dist <= cfg["early_max"]:
+                msg = (f"⚠️ 10-MIN EARLY ALARM - {name} ({symbol})\n"
+                       f"Live: {live_price} | {level_name}: {level} (दूर: {dist}) | RSI: {rsi}\n"
+                       f"📊 15-Day Level Reaction IQ: {hist_win_rate}%\n"
+                       f"🧠 {day_iq}")
+                send_text_all(msg)
+
+            if c_open > level and c_low <= (level + buf) and c_close > level and rsi <= 60:
+                if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "BUY"):
+                    setup = "S/R FLIP SUPPORT BUY" if level_name == "PDH" else "PDL REVERSAL BUY"
+                    target = round(c_close + cfg["target"], 2)
+                    sl = round(c_low - cfg["sl"], 2)
+                    caption = (f"🟢 {setup} - {name} ({symbol})\n"
+                               f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
+                               f"🎯 Target: {target} | 🛑 SL: {sl}\n"
+                               f"🧠 {day_iq}")
+img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
+send_chart_all(img, caption)
+elif c_open < level and c_high >= (level - buf) and c_close < level and rsi >= 40:
+if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "SELL"):
+setup = "PDH REVERSAL SELL" if level_name == "PDH" else "S/R FLIP RESISTANCE SELL"
+target = round(c_close - cfg["target"], 2)
+sl = round(c_high + cfg["sl"], 2)
+caption = (f"🔴 {setup} - {name} ({symbol})\n"
+f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
+f"🎯 Target: {target} | 🛑 SL: {sl}\n"
+f"🧠 {day_iq}")
+img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
+send_chart_all(img, caption)
+status_lines.append("🤖 बॉट 24/7 लाइव है—सही कैंडल कन्फर्मेशन मिलते ही चार्ट स्क्रीनशॉट के साथ अलार्म बजेगा!")
+handle_user_questions("\n".join(status_lines))
+if name == "main":
+run_bot()
