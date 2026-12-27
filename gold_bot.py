@@ -228,20 +228,24 @@ def run_bot():
                                f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
                                f"🎯 Target: {target} | 🛑 SL: {sl}\n"
                                f"🧠 {day_iq}")
-img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
-send_chart_all(img, caption)
-elif c_open < level and c_high >= (level - buf) and c_close < level and rsi >= 40:
-if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "SELL"):
-setup = "PDH REVERSAL SELL" if level_name == "PDH" else "S/R FLIP RESISTANCE SELL"
-target = round(c_close - cfg["target"], 2)
-sl = round(c_high + cfg["sl"], 2)
-caption = (f"🔴 {setup} - {name} ({symbol})\n"
-f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
-f"🎯 Target: {target} | 🛑 SL: {sl}\n"
-f"🧠 {day_iq}")
-img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
-send_chart_all(img, caption)
-status_lines.append("🤖 बॉट 24/7 लाइव है—सही कैंडल कन्फर्मेशन मिलते ही चार्ट स्क्रीनशॉट के साथ अलार्म बजेगा!")
-handle_user_questions("\n".join(status_lines))
-if name == "main":
-run_bot()
+                    img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
+                    send_chart_all(img, caption)
+
+            elif c_open < level and c_high >= (level - buf) and c_close < level and rsi >= 40:
+                if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "SELL"):
+                    setup = "PDH REVERSAL SELL" if level_name == "PDH" else "S/R FLIP RESISTANCE SELL"
+                    target = round(c_close - cfg["target"], 2)
+                    sl = round(c_high + cfg["sl"], 2)
+                    caption = (f"🔴 {setup} - {name} ({symbol})\n"
+                               f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
+                               f"🎯 Target: {target} | 🛑 SL: {sl}\n"
+                               f"🧠 {day_iq}")
+                    img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
+                    send_chart_all(img, caption)
+
+    status_lines.append("🤖 बॉट 24/7 लाइव है—सही कैंडल कन्फर्मेशन मिलते ही चार्ट स्क्रीनशॉट के साथ अलार्म बजेगा!")
+    handle_user_questions("\n".join(status_lines))
+
+
+if __name__ == "__main__":
+    run_bot()
