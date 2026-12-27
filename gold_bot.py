@@ -297,4 +297,9 @@ def run_bot():
 
 
 if __name__ == "__main__":
-    run_bot()
+    for iteration in range(5):
+        try:
+            run_bot()
+        except requests.RequestException as e:
+            print(f"Network error during bot run {iteration + 1}/5:", e)
+        time.sleep(60)
