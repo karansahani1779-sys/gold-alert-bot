@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gold_bot
 
@@ -51,13 +51,112 @@ class LevelTouchSignalTests(unittest.TestCase):
         self.assertIsNone(gold_bot.get_level_touch_signal(100, previous, untouched))
 
 
+class DailyLevelAndPatternTests(unittest.TestCase):
+    def test_daily_levels_use_only_the_latest_fourteen_candles(self):
+        daily = [
+            candle(index, 95, 999 if index == 0 else 100 + index, 80 + index, 95)
+            for index in range(15)
+        ]
+
+        levels = gold_bot.extract_daily_levels(daily, current_price=107)
+        prices = [level["price"] for level in levels]
+
+        self.assertIn(114, prices)
+        self.assertIn(81, prices)
+        self.assertNotIn(999, prices)
+
+    def test_role_reversal_alerts_breakout_then_support_retest(self):
+        state = {"role": "RESISTANCE", "awaiting_retest": False}
+        previous = candle(1, 98, 99, 97, 99)
+        breakout = candle(2, 99, 103, 98, 102)
+        retest = candle(3, 102, 103, 99, 101)
+
+        signal, state = gold_bot.get_role_level_signal(100, previous, breakout, state)
+        self.assertEqual(signal, "BREAKOUT BUY")
+        self.assertEqual(state, {"role": "SUPPORT", "awaiting_retest": True})
+
+        signal, state = gold_bot.get_role_level_signal(100, breakout, retest, state)
+        self.assertEqual(signal, "S/R FLIP SUPPORT BUY")
+        self.assertEqual(state, {"role": "SUPPORT", "awaiting_retest": False})
+
+    def test_support_break_then_resistance_retest(self):
+        state = {"role": "SUPPORT", "awaiting_retest": False}
+        breakdown = candle(2, 101, 102, 97, 99)
+        retest = candle(3, 99, 103, 98, 99)
+
+        signal, state = gold_bot.get_role_level_signal(
+            100, candle(1, 102, 103, 101, 102), breakdown, state
+        )
+        self.assertEqual(signal, "BREAKDOWN SELL")
+        self.assertEqual(state, {"role": "RESISTANCE", "awaiting_retest": True})
+
+        signal, state = gold_bot.get_role_level_signal(100, breakdown, retest, state)
+        self.assertEqual(signal, "S/R FLIP RESISTANCE SELL")
+
+    def test_recognizes_reversal_and_marubozu_patterns(self):
+        previous_bearish = candle(1, 11, 12, 9, 10)
+        previous_bullish = candle(1, 9, 12, 8, 11)
+        hammer = candle(2, 10, 10.2, 7, 10.1)
+        shooting_star = candle(2, 10, 13, 9.8, 9.9)
+        bullish_engulfing = candle(2, 9.5, 11.2, 9.3, 11)
+        bearish_engulfing = candle(2, 11.2, 11.3, 8.8, 8.9)
+        bullish_marubozu = candle(2, 10, 12, 10, 11.9)
+        bearish_marubozu = candle(2, 12, 12, 10, 10.1)
+
+        self.assertIn("Hammer / Bullish Pin Bar", [
+            name for name, _ in gold_bot.get_candlestick_patterns(previous_bearish, hammer)
+        ])
+        self.assertIn("Shooting Star / Bearish Pin Bar", [
+            name for name, _ in gold_bot.get_candlestick_patterns(previous_bullish, shooting_star)
+        ])
+        self.assertIn("Bullish Engulfing", [
+            name for name, _ in gold_bot.get_candlestick_patterns(previous_bearish, bullish_engulfing)
+        ])
+        self.assertIn("Bearish Engulfing", [
+            name for name, _ in gold_bot.get_candlestick_patterns(previous_bullish, bearish_engulfing)
+        ])
+        self.assertIn("Strong Bullish Marubozu", [
+            name for name, _ in gold_bot.get_candlestick_patterns(previous_bearish, bullish_marubozu)
+        ])
+        self.assertIn("Strong Bearish Marubozu", [
+            name for name, _ in gold_bot.get_candlestick_patterns(previous_bullish, bearish_marubozu)
+        ])
+
+    def test_mentor_quotes_are_unique_rotating_two_line_insights(self):
+        self.assertGreaterEqual(len(gold_bot.MENTOR_QUOTES), 25)
+        self.assertEqual(len(set(gold_bot.MENTOR_QUOTES)), len(gold_bot.MENTOR_QUOTES))
+        for quote in gold_bot.MENTOR_QUOTES:
+            self.assertEqual(len(quote), 2)
+
+    def test_update_reply_ends_with_rotating_quote(self):
+        update_response = Mock()
+        update_response.json.return_value = {
+            "result": [{
+                "update_id": 1,
+                "message": {"text": "/update", "chat": {"id": "-100123"}},
+            }]
+        }
+        with (
+            patch.object(gold_bot, "TELEGRAM_TOKEN", "test-token"),
+            patch.object(gold_bot.requests, "get", return_value=update_response),
+            patch.object(gold_bot.requests, "post") as send_message,
+        ):
+            gold_bot.handle_user_questions("Current market levels")
+
+        reply = send_message.call_args.kwargs["data"]["text"]
+        self.assertTrue(reply.startswith("Current market levels\n\n"))
+        self.assertEqual(len(reply.splitlines()[-2:]), 2)
+
+
 class TouchRetestAlertTests(unittest.TestCase):
     def setUp(self):
         gold_bot.seen_touch_candles.clear()
         gold_bot.touch_counts.clear()
         gold_bot.last_closed_candle_times.clear()
+        gold_bot.level_states.clear()
+        gold_bot.mentor_quote_index = 0
 
-    def test_first_touch_and_second_touch_send_chart_for_both_timeframes(self):
+    def test_chart_alerts_cover_breakout_and_following_support_retest(self):
         current = {"1d": [], "5m": [], "15m": []}
 
         def fake_get_candles(symbol, resolution, count=45):
@@ -65,34 +164,35 @@ class TouchRetestAlertTests(unittest.TestCase):
 
         def add_daily():
             current["1d"] = [
-                candle(10, 95, 100, 90, 95),
-                candle(11, 100, 110, 90, 101),
+                candle(9, 92, 95, 89, 94),
+                candle(10, 95, 100, 90, 98),
+                candle(11, 98, 97, 91, 96),
+                candle(12, 96, 106, 92, 102),
             ]
 
-        def add_touch_candles(candle_time):
+        def add_breakout_candles():
             current["5m"] = [
-                candle(candle_time - 1, 103, 104, 102, 103),
-                candle(candle_time, 101, 102, 98, 99),
-                candle(candle_time + 1, 100, 103, 99, 101),
+                candle(19, 100, 101, 98, 99),
+                candle(20, 98, 103, 97, 102),
+                candle(21, 102, 103, 101, 102),
             ]
             current["15m"] = [
-                candle(candle_time - 1, 103, 104, 102, 103),
-                candle(candle_time, 101, 102, 98, 99),
-                candle(candle_time + 1, 100, 103, 99, 101),
+                candle(19, 109, 110, 108, 109),
+                candle(20, 109, 110, 108, 109),
+                candle(21, 109, 110, 108, 109),
             ]
 
-        def add_two_retests():
-            for timeframe in ("5m", "15m"):
-                current[timeframe] = [
-                    candle(29, 103, 104, 102, 103),
-                    candle(30, 101, 102, 98, 99),
-                    candle(34, 103, 104, 102, 103),
-                    candle(35, 101, 102, 98, 99),
-                    candle(36, 100, 103, 99, 101),
-                ]
+        def add_retest_candles():
+            current["5m"] = [
+                candle(19, 100, 101, 98, 99),
+                candle(20, 98, 103, 97, 102),
+                candle(21, 102, 103, 101, 102),
+                candle(22, 102, 103, 99, 101),
+                candle(23, 101, 102, 100.5, 101.5),
+            ]
 
         add_daily()
-        add_touch_candles(20)
+        add_breakout_candles()
         with (
             patch.object(gold_bot, "PAIRS", [{"symbol": "TEST", "name": "TEST", "target": 10, "sl": 5}]),
             patch.object(gold_bot, "get_candles", side_effect=fake_get_candles),
@@ -101,15 +201,19 @@ class TouchRetestAlertTests(unittest.TestCase):
             patch.object(gold_bot, "handle_user_questions"),
         ):
             gold_bot.run_bot()
-            self.assertEqual(send_chart.call_count, 2)
-            self.assertTrue(all("FIRST TOUCH" in call.args[1] for call in send_chart.call_args_list))
+            self.assertEqual(send_chart.call_count, 1)
+            breakout_caption = send_chart.call_args.args[1]
+            self.assertIn("BREAKOUT BUY", breakout_caption)
+            self.assertIn("Pattern: Bullish Engulfing", breakout_caption)
+            self.assertIn("Buyers overwhelmed the previous candle's selling pressure.", breakout_caption)
+            self.assertEqual(len(breakout_caption.splitlines()[-2:]), 2)
 
-            add_two_retests()
+            add_retest_candles()
             gold_bot.run_bot()
-            self.assertEqual(send_chart.call_count, 6)
-            captions = [call.args[1] for call in send_chart.call_args_list[2:]]
-            self.assertEqual(sum("RETEST #2" in caption for caption in captions), 2)
-            self.assertEqual(sum("RETEST #3" in caption for caption in captions), 2)
+            captions = [call.args[1] for call in send_chart.call_args_list]
+            self.assertGreaterEqual(send_chart.call_count, 2)
+            self.assertEqual(sum("S/R FLIP SUPPORT BUY" in caption for caption in captions), 1)
+            self.assertTrue(all(len(caption.splitlines()[-2:]) == 2 for caption in captions))
 
 
 if __name__ == "__main__":

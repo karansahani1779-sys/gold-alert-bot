@@ -25,6 +25,217 @@ PAIRS = [
 seen_touch_candles = set()
 touch_counts = {}
 last_closed_candle_times = {}
+level_states = {}
+mentor_quote_index = 0
+
+MENTOR_QUOTES = (
+    ("Sabr ko strategy banao, har candle par react mat karo.", "Patience protects both your capital and your clarity."),
+    ("Risk pehle tay karo, trade baad mein lo.", "A disciplined loss is smaller than an undisciplined hope."),
+    ("Support aur resistance raaste hain, guarantees nahi.", "Wait for the close; let price confirm the story."),
+    ("Har setup zaroori nahi, sahi setup zaroori hai.", "Selective traders preserve the energy to trade another day."),
+    ("Chhota risk, lambi race.", "Protecting capital is the first step toward consistency."),
+    ("Level tootne par chase nahi, retest ka intezar karo.", "The best entries often reward patience, not urgency."),
+    ("Market ko suno, apni prediction ko nahi.", "Stay flexible when price gives you new information."),
+    ("Loss ko accept karna bhi ek skill hai.", "A planned exit is a sign of strength, not failure."),
+    ("Ek achha trade process se banta hai, luck se nahi.", "Repeat your rules; let outcomes take care of themselves."),
+    ("Jab level hold kare, buyers ya sellers ka sabr dekho.", "Price action speaks loudest when you give it room."),
+    ("FOMO se door, apne plan ke paas raho.", "Missing a move is cheaper than forcing a bad trade."),
+    ("Har breakout sachcha nahi hota; close ka saboot dekho.", "Confirmation helps separate conviction from a brief spike."),
+    ("Profit ko respect karo, risk ko control mein rakho.", "Consistency is built one well-managed decision at a time."),
+    ("Aaj ka goal perfect hona nahi, disciplined rehna hai.", "A repeatable process beats a perfect prediction."),
+    ("Retest par dhairya, entry mein behtar clarity.", "Let the level prove its new role before you commit."),
+    ("Market kisi ka qarz nahi rakhta; apna risk sambhalo.", "No single trade deserves more than your risk limit."),
+    ("Kam trades, behtar focus, mazboot decisions.", "Quality setups deserve attention; noise does not."),
+    ("Stop-loss plan ka hissa hai, dushman nahi.", "A stop keeps one idea from becoming a costly attachment."),
+    ("S/R ko map samjho, manzil nahi.", "Use levels to frame decisions, never to promise outcomes."),
+    ("Jaldi ka faisla aksar mehnga hota hai.", "Pause, check the candle close, then choose with intention."),
+    ("Nuksan ke baad size mat badhao; plan par wapas aao.", "Recovery starts with discipline, not revenge trading."),
+    ("Market mein pehle capital bachao, phir mauka pakdo.", "Survival gives your edge time to work."),
+    ("Ek candle signal de sakti hai, confirmation confidence deti hai.", "Trade evidence, not the excitement of a single wick."),
+    ("Apni jeet ko humility aur loss ko learning se lo.", "Stay grounded in both outcomes; keep improving the process."),
+    ("Sahi level par sahi sabr, wahi asli edge hai.", "Mastery is often the courage to wait."),
+    ("Har din naya mauka hai; kal ka trade aaj mat uthao.", "Reset your mindset and evaluate the current chart alone."),
+    ("Risk/reward samjhe bina entry mat lo.", "Know what you can lose before thinking about what you can gain."),
+    ("Price level ke paar band ho, tabhi breakout ko maan do.", "A candle close is stronger evidence than an intrabar touch."),
+    ("Apne rules likho, aur mushkil waqt mein bhi nibhao.", "Discipline matters most when emotions ask you to improvise."),
+    ("Trading marathon hai; ek setup se kahani nahi banti.", "Keep your pace steady and your risk deliberately small."),
+)
+
+
+def next_mentor_quote():
+    global mentor_quote_index
+    quote = MENTOR_QUOTES[mentor_quote_index % len(MENTOR_QUOTES)]
+    mentor_quote_index += 1
+    return "\n".join(quote)
+
+
+def with_mentor_quote(message):
+    return f"{message.rstrip()}\n\n{next_mentor_quote()}"
+
+
+def extract_daily_levels(daily_candles, current_price=None, lookback=14):
+    """Return distinct 1D swing highs/lows and the 14-day extremes."""
+    candles = daily_candles[-lookback:]
+    if not candles:
+        return []
+
+    levels = {}
+
+    def add_level(price, kind):
+        price = float(price)
+        levels.setdefault(price, set()).add(kind)
+
+    for index, candle in enumerate(candles):
+        high = float(candle["high"])
+        low = float(candle["low"])
+        if index == 0 or index == len(candles) - 1:
+            continue
+        previous = candles[index - 1]
+        following = candles[index + 1]
+        if high >= float(previous["high"]) and high >= float(following["high"]):
+            add_level(high, "1D swing high")
+        if low <= float(previous["low"]) and low <= float(following["low"]):
+            add_level(low, "1D swing low")
+
+    add_level(max(float(candle["high"]) for candle in candles), "14D high")
+    add_level(min(float(candle["low"]) for candle in candles), "14D low")
+
+    if current_price is not None:
+        highs = sorted({float(candle["high"]) for candle in candles})
+        lows = sorted({float(candle["low"]) for candle in candles})
+        if not any(price > current_price for price in levels):
+            above = [price for price in highs if price > current_price]
+            if above:
+                add_level(min(above), "nearest 1D high")
+        if not any(price < current_price for price in levels):
+            below = [price for price in lows if price < current_price]
+            if below:
+                add_level(max(below), "nearest 1D low")
+
+    return [
+        {"price": price, "name": " / ".join(sorted(kinds))}
+        for price, kinds in sorted(levels.items())
+    ]
+
+
+def nearest_level(levels, states, symbol, current_price, role):
+    candidates = [
+        level["price"]
+        for level in levels
+        if states[(symbol, round(level["price"], 8))]["role"] == role
+        and (
+            level["price"] > current_price
+            if role == "RESISTANCE"
+            else level["price"] < current_price
+        )
+    ]
+    if not candidates:
+        return None
+    return min(candidates) if role == "RESISTANCE" else max(candidates)
+
+
+def get_candlestick_patterns(previous_candle, candle):
+    """Identify common reversal and momentum candles with their market psychology."""
+    open_price = float(candle["open"])
+    high = float(candle["high"])
+    low = float(candle["low"])
+    close = float(candle["close"])
+    previous_open = float(previous_candle["open"])
+    previous_close = float(previous_candle["close"])
+    body = abs(close - open_price)
+    candle_range = high - low
+    if candle_range <= 0:
+        return []
+
+    upper_wick = high - max(open_price, close)
+    lower_wick = min(open_price, close) - low
+    patterns = []
+
+    if lower_wick >= max(body * 2, candle_range * 0.45) and upper_wick <= candle_range * 0.2:
+        patterns.append((
+            "Hammer / Bullish Pin Bar",
+            "Buyers rejected lower prices and defended demand at this level.",
+        ))
+    if upper_wick >= max(body * 2, candle_range * 0.45) and lower_wick <= candle_range * 0.2:
+        patterns.append((
+            "Shooting Star / Bearish Pin Bar",
+            "Sellers rejected higher prices and defended supply at this level.",
+        ))
+    if (
+        close > open_price
+        and previous_close < previous_open
+        and open_price <= previous_close
+        and close >= previous_open
+    ):
+        patterns.append((
+            "Bullish Engulfing",
+            "Buyers overwhelmed the previous candle's selling pressure.",
+        ))
+    if (
+        close < open_price
+        and previous_close > previous_open
+        and open_price >= previous_close
+        and close <= previous_open
+    ):
+        patterns.append((
+            "Bearish Engulfing",
+            "Sellers overwhelmed the previous candle's buying pressure.",
+        ))
+    if body / candle_range >= 0.85 and upper_wick <= candle_range * 0.1 and lower_wick <= candle_range * 0.1:
+        if close > open_price:
+            patterns.append((
+                "Strong Bullish Marubozu",
+                "Persistent buying conviction carried price near the candle high.",
+            ))
+        elif close < open_price:
+            patterns.append((
+                "Strong Bearish Marubozu",
+                "Persistent selling conviction carried price near the candle low.",
+            ))
+    return patterns
+
+
+def get_role_level_signal(level, previous_candle, candle, state):
+    """Apply close-based role reversal and return (alert, updated state)."""
+    previous_close = float(previous_candle["close"])
+    close = float(candle["close"])
+    high = float(candle["high"])
+    low = float(candle["low"])
+    role = state["role"]
+
+    if role == "RESISTANCE":
+        if previous_close <= level and close > level:
+            state.update(role="SUPPORT", awaiting_retest=True)
+            return "BREAKOUT BUY", state
+        if state["awaiting_retest"] and previous_close < level and high >= level and close <= level:
+            state["awaiting_retest"] = False
+            return "S/R FLIP RESISTANCE SELL", state
+    else:
+        if previous_close >= level and close < level:
+            state.update(role="RESISTANCE", awaiting_retest=True)
+            return "BREAKDOWN SELL", state
+        if state["awaiting_retest"] and previous_close > level and low <= level and close >= level:
+            state["awaiting_retest"] = False
+            return "S/R FLIP SUPPORT BUY", state
+    return None, state
+
+
+def get_role_level_touch_signal(level, previous_candle, candle, role):
+    if float(candle["low"]) > level or float(candle["high"]) < level:
+        return None
+
+    previous_close = float(previous_candle["close"])
+    candle_open = float(candle["open"])
+    candle_close = float(candle["close"])
+    body = abs(candle_close - candle_open)
+    if role == "SUPPORT" and previous_close > level and candle_close >= level:
+        lower_wick = min(candle_open, candle_close) - float(candle["low"])
+        return "BOUNCE BUY" if candle_close > candle_open or lower_wick > body else "SUPPORT TOUCH"
+    if role == "RESISTANCE" and previous_close < level and candle_close <= level:
+        upper_wick = float(candle["high"]) - max(candle_open, candle_close)
+        return "REJECTION SELL" if candle_close < candle_open or upper_wick > body else "RESISTANCE TOUCH"
+    return None
+
 
 def send_text_all(message, target_chat=None):
     if not TELEGRAM_TOKEN:
@@ -54,7 +265,7 @@ def send_chart_all(image_buf, caption):
                 print(f"Photo error for {cid}: {response.status_code} {response.text}")
         except Exception as e:
             print("Photo error:", e)
-def generate_chart_image(candles, title, pdh, pdl, entry, target=None, sl=None):
+def generate_chart_image(candles, title, resistance, support, entry, target=None, sl=None):
     recent = candles[-35:]
     fig, ax = plt.subplots(figsize=(9, 5), dpi=130)
     fig.patch.set_facecolor('#0d1117')
@@ -68,8 +279,10 @@ def generate_chart_image(candles, title, pdh, pdl, entry, target=None, sl=None):
         body_height = max(abs(cl - o), 0.15)
         ax.bar(i, body_height, bottom=body_bottom, width=0.6, color=color, edgecolor=color)
 
-    ax.axhline(pdh, color='#38bdf8', linestyle='-', linewidth=1.5, label=f'1D PDH: {pdh}')
-    ax.axhline(pdl, color='#38bdf8', linestyle='--', linewidth=1.5, label=f'1D PDL: {pdl}')
+    if resistance is not None:
+        ax.axhline(resistance, color='#38bdf8', linestyle='-', linewidth=1.5, label=f'1D Resistance: {resistance}')
+    if support is not None:
+        ax.axhline(support, color='#38bdf8', linestyle='--', linewidth=1.5, label=f'1D Support: {support}')
     ax.axhline(entry, color='#facc15', linestyle=':', linewidth=1.4, label=f'ALERT PRICE: {entry}')
     if target is not None:
         ax.axhline(target, color='#00e676', linestyle='-.', linewidth=1.4, label=f'TARGET: {target}')
@@ -166,7 +379,7 @@ def handle_user_questions(status_summary):
                 try:
                     response = requests.post(
                         send_url,
-                        data={"chat_id": chat_id, "text": status_summary},
+                        data={"chat_id": chat_id, "text": with_mentor_quote(status_summary)},
                         timeout=12,
                     )
                     print(f"Status response for {chat_id}: {response.status_code} {response.text}")
@@ -178,7 +391,7 @@ def handle_user_questions(status_summary):
         print("Update check error:", e)
 
 def run_bot():
-    status_lines = ["PDH/PDL touch alerts are monitored on 5m and 15m candles.\n"]
+    status_lines = ["14-day 1D swing levels, role reversals, and candle patterns are monitored on 5m and 15m closes.\n"]
 
     for cfg in PAIRS:
         symbol = cfg["symbol"]
@@ -196,9 +409,28 @@ def run_bot():
             status_lines.append(f"⚠️ {name} ({symbol}): candle history is insufficient for touch alerts.\n")
             continue
 
-        yesterday = daily[-2]
-        pdh = float(yesterday["high"])
-        pdl = float(yesterday["low"])
+        daily_closed = daily[:-1]
+        current_price = float(m5[-2]["close"])
+        levels = extract_daily_levels(daily_closed, current_price=current_price)
+        if not levels:
+            status_lines.append(f"⚠️ {name} ({symbol}): no 1D levels could be extracted.\n")
+            continue
+        initial_price = float(m5[-3]["close"])
+
+        current_level_keys = {
+            (symbol, round(level["price"], 8))
+            for level in levels
+        }
+        for state_key in list(level_states):
+            if state_key[0] == symbol and state_key not in current_level_keys:
+                del level_states[state_key]
+        for level in levels:
+            state_key = (symbol, round(level["price"], 8))
+            if state_key not in level_states:
+                level_states[state_key] = {
+                    "role": "SUPPORT" if level["price"] < initial_price else "RESISTANCE",
+                    "awaiting_retest": False,
+                }
 
         for timeframe, candles in (("5m", m5), ("15m", m15)):
             cursor_key = (symbol, timeframe)
@@ -213,26 +445,59 @@ def run_bot():
 
             for index in candle_indexes:
                 previous_candle, candle = candles[index - 1], candles[index]
-                for level_name, level in (("PDH", pdh), ("PDL", pdl)):
-                    signal = get_level_touch_signal(level, previous_candle, candle)
-                    if signal is None:
+                for level_info in levels:
+                    level = level_info["price"]
+                    level_name = level_info["name"]
+                    state_key = (symbol, round(level, 8))
+                    state = level_states[state_key]
+                    role_signal, state = get_role_level_signal(
+                        level, previous_candle, candle, state
+                    )
+                    touched = float(candle["low"]) <= level <= float(candle["high"])
+                    touch_signal = (
+                        get_role_level_touch_signal(
+                            level, previous_candle, candle, state["role"]
+                        )
+                        if touched and role_signal is None
+                        else None
+                    )
+                    patterns = (
+                        get_candlestick_patterns(previous_candle, candle)
+                        if touched
+                        else []
+                    )
+                    if role_signal is None and touch_signal is None and not patterns:
                         continue
 
-                    candle_key = (symbol, timeframe, level_name, candle["time"])
+                    candle_key = (symbol, timeframe, round(level, 8), candle["time"])
                     if candle_key in seen_touch_candles:
                         continue
                     seen_touch_candles.add(candle_key)
 
-                    count_key = (symbol, timeframe, level_name)
+                    count_key = (symbol, timeframe, round(level, 8))
                     touch_counts[count_key] = touch_counts.get(count_key, 0) + 1
                     touch_number = touch_counts[count_key]
                     touch_label = "FIRST TOUCH" if touch_number == 1 else f"RETEST #{touch_number}"
+                    signal = role_signal or touch_signal
+                    pattern_lines = [
+                        f"Pattern: {pattern_name} — {psychology}"
+                        for pattern_name, psychology in patterns
+                    ]
+                    alert_title = signal or patterns[0][0]
                     candle_open = float(candle["open"])
                     candle_high = float(candle["high"])
                     candle_low = float(candle["low"])
                     candle_close = float(candle["close"])
-                    is_buy = signal.endswith("BUY")
-                    is_sell = signal.endswith("SELL")
+                    pattern_buy = any(
+                        "Bullish" in pattern_name or "Hammer" in pattern_name
+                        for pattern_name, _ in patterns
+                    )
+                    pattern_sell = any(
+                        "Bearish" in pattern_name or "Shooting Star" in pattern_name
+                        for pattern_name, _ in patterns
+                    )
+                    is_buy = (signal or "").endswith("BUY") or (signal is None and pattern_buy)
+                    is_sell = (signal or "").endswith("SELL") or (signal is None and pattern_sell)
                     target = round(candle_close + cfg["target"], 2) if is_buy else (
                         round(candle_close - cfg["target"], 2) if is_sell else None
                     )
@@ -240,18 +505,21 @@ def run_bot():
                         round(candle_high + cfg["sl"], 2) if is_sell else None
                     )
                     caption = (
-                        f"{signal} — {touch_label} ({timeframe})\n"
-                        f"{name} ({symbol}) | {level_name}: {level}\n"
+                        f"{alert_title} — {touch_label} ({timeframe})\n"
+                        f"{name} ({symbol}) | {level_name}: {level} | Role: {state['role']}\n"
                         f"Previous close: {float(previous_candle['close'])} | "
                         f"O {candle_open} / H {candle_high} / L {candle_low} / C {candle_close}"
                     )
+                    if pattern_lines:
+                        caption += "\n" + "\n".join(pattern_lines)
                     if target is not None:
                         caption += f"\nTarget: {target} | Stop: {sl}"
+                    caption = with_mentor_quote(caption)
                     image = generate_chart_image(
                         candles,
-                        f"{name} ({symbol}) {timeframe} - {signal}",
-                        pdh,
-                        pdl,
+                        f"{name} ({symbol}) {timeframe} - {alert_title}",
+                        nearest_level(levels, level_states, symbol, current_price, "RESISTANCE"),
+                        nearest_level(levels, level_states, symbol, current_price, "SUPPORT"),
                         level,
                         target,
                         sl,
@@ -263,7 +531,12 @@ def run_bot():
                 int(candles[-2]["time"]),
             )
 
-        status_lines.append(f"🔹 {name} ({symbol}) | PDH: {pdh} | PDL: {pdl}\n")
+        resistance = nearest_level(levels, level_states, symbol, current_price, "RESISTANCE")
+        support = nearest_level(levels, level_states, symbol, current_price, "SUPPORT")
+        status_lines.append(
+            f"🔹 {name} ({symbol}) | Nearest 1D Resistance: {resistance} | "
+            f"Nearest 1D Support: {support}\n"
+        )
 
     handle_user_questions("\n".join(status_lines))
 
