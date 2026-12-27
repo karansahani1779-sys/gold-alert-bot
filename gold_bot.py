@@ -1,6 +1,7 @@
 import requests
 import time
 import io
+import os
 from datetime import datetime
 import matplotlib
 matplotlib.use('Agg')
@@ -10,11 +11,11 @@ BASE_URLS = [
     "https://" + "api.delta.exchange/v2/history/candles",
     "https://" + "api.india.delta.exchange/v2/history/candles",
 ]
-TELEGRAM_TOKEN = "9098815488:AAH4yvFXIbgiYdhZNXrwHuO9p200KyRiu9o"
-PERSONAL_CHAT_ID = "8417082908"
-GROUP_CHAT_ID = "-5600531740"
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+PERSONAL_CHAT_ID = os.environ.get("PERSONAL_CHAT_ID", "")
+GROUP_CHAT_ID = os.environ.get("GROUP_CHAT_ID", "")
 
-ALL_CHATS = [PERSONAL_CHAT_ID, GROUP_CHAT_ID]
+ALL_CHATS = [chat_id for chat_id in (PERSONAL_CHAT_ID, GROUP_CHAT_ID) if chat_id]
 
 PAIRS = [
     {"symbol": "XAUTUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0},
@@ -23,21 +24,31 @@ PAIRS = [
 ]
 
 def send_text_all(message, target_chat=None):
+    if not TELEGRAM_TOKEN:
+        print("Telegram bot token is not configured")
+        return
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     chats = [target_chat] if target_chat else ALL_CHATS
     for cid in chats:
         try:
-            requests.post(url, data={"chat_id": cid, "text": message}, timeout=12)
+            response = requests.post(url, data={"chat_id": cid, "text": message}, timeout=12)
+            if not response.ok:
+                print(f"Send error for {cid}: {response.status_code} {response.text}")
         except Exception as e:
             print("Send error:", e)
 
 def send_chart_all(image_buf, caption):
+    if not TELEGRAM_TOKEN:
+        print("Telegram bot token is not configured")
+        return
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     for cid in ALL_CHATS:
         try:
             image_buf.seek(0)
             files = {"photo": ("chart.png", image_buf, "image/png")}
-            requests.post(url, data={"chat_id": cid, "caption": caption}, files=files, timeout=20)
+            response = requests.post(url, data={"chat_id": cid, "caption": caption}, files=files, timeout=20)
+            if not response.ok:
+                print(f"Photo error for {cid}: {response.status_code} {response.text}")
         except Exception as e:
             print("Photo error:", e)
     time.sleep(2)
@@ -159,10 +170,13 @@ def is_strong_reversal_candle(c_open, c_high, c_low, c_close, direction):
         return c_close < c_open and (upper_wick >= body * 0.65 or body >= total_range * 0.52)
 
 def handle_user_questions(status_summary):
+    if not TELEGRAM_TOKEN:
+        print("Telegram bot token is not configured")
+        return
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
     send_url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
-        res = requests.get(url, timeout=10).json()
+        res = requests.get(url, params={"timeout": 5}, timeout=10).json()
         updates = res.get("result", [])
         if not updates:
             return
@@ -170,36 +184,23 @@ def handle_user_questions(status_summary):
         for u in updates:
             msg = u.get("message") or u.get("edited_message") or {}
             text = msg.get("text", "").lower()
-            if text.strip().startswith("/update"):
-                chat_id = str(msg.get("chat", {}).get("id", ""))
-                if chat_id:
-                    try:
-                        response = requests.post(
-                            send_url,
-                            data={"chat_id": chat_id, "text": status_summary},
-                            timeout=12,
-                        )
-                        print(f"Status response for {chat_id}: {response.status_code} {response.text}")
-                        response.raise_for_status()
-                    except Exception as e:
-                        print(f"Status send error for {chat_id}:", e)
-            elif any(word in text for word in ("update", "status")):
-                for cid in ALL_CHATS:
-                    try:
-                        response = requests.post(
-                            send_url,
-                            data={"chat_id": cid, "text": status_summary},
-                            timeout=12,
-                        )
-                        print(f"Status response for {cid}: {response.status_code} {response.text}")
-                        response.raise_for_status()
-                    except Exception as e:
-                        print(f"Status send error for {cid}:", e)
-            elif u.get("message"):
-                chat_id = str(msg.get("chat", {}).get("id", ""))
-                if chat_id and any(word in text for word in ("kya", "price", "hal", "hello", "hi", "start")):
-                    send_text_all(status_summary, target_chat=chat_id)
-        requests.get(url, params={"offset": last_update_id + 1}, timeout=10)
+            chat_id = str(msg.get("chat", {}).get("id", ""))
+            if chat_id and (
+                text.strip().startswith("/update")
+                or any(word in text for word in ("update", "status"))
+                or any(word in text for word in ("kya", "price", "hal", "hello", "hi", "start"))
+            ):
+                try:
+                    response = requests.post(
+                        send_url,
+                        data={"chat_id": chat_id, "text": status_summary},
+                        timeout=12,
+                    )
+                    print(f"Status response for {chat_id}: {response.status_code} {response.text}")
+                    response.raise_for_status()
+                except Exception as e:
+                    print(f"Status send error for {chat_id}:", e)
+        requests.get(url, params={"offset": last_update_id + 1, "timeout": 5}, timeout=10)
     except Exception as e:
         print("Update check error:", e)
 
@@ -297,9 +298,7 @@ def run_bot():
 
 
 if __name__ == "__main__":
-    for iteration in range(55):
-        try:
-            run_bot()
-        except requests.RequestException as e:
-            print(f"Network error during bot run {iteration + 1}/5:", e)
-        time.sleep(60)
+    try:
+        run_bot()
+    except requests.RequestException as e:
+        print("Network error during bot run:", e)
