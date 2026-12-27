@@ -297,7 +297,7 @@ def run_bot():
 
 
 if __name__ == "__main__":
-    for iteration in range(5):
+    for iteration in range(55):
         try:
             run_bot()
         except requests.RequestException as e:
