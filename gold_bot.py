@@ -6,7 +6,10 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-BASE_URL = "https://" + "api.delta.exchange/v2/history/candles"
+BASE_URLS = [
+    "https://" + "api.delta.exchange/v2/history/candles",
+    "https://" + "api.india.delta.exchange/v2/history/candles",
+]
 TELEGRAM_TOKEN = "9098815488:AAH4yvFXIbgiYdhZNXrwHuO9p200KyRiu9o"
 PERSONAL_CHAT_ID = "8417082908"
 GROUP_CHAT_ID = "-5600531740"
@@ -15,6 +18,7 @@ ALL_CHATS = [PERSONAL_CHAT_ID, GROUP_CHAT_ID]
 
 PAIRS = [
     {"symbol": "XAUTUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0},
+    {"symbol": "PAXGUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0},
     {"symbol": "ETHUSD",  "name": "ETHEREUM", "early_min": 5.0, "early_max": 15.0, "touch_buf": 4.0, "target": 20.0, "sl": 10.0, "min_candle": 8.0}
 ]
 
@@ -126,10 +130,23 @@ def get_candles(symbol, resolution, count=45):
     sec = 86400 if resolution == "1d" else 900
     start = now - (count * sec * 2)
     params = {"resolution": resolution, "symbol": symbol, "start": start, "end": now}
-    res = requests.get(BASE_URL, params=params, timeout=12).json()
-    candles = res.get("result", [])
-    candles.sort(key=lambda x: x["time"])
-    return candles
+    last_error = None
+    got_response = False
+    for base_url in BASE_URLS:
+        try:
+            response = requests.get(base_url, params=params, timeout=12)
+            response.raise_for_status()
+            candles = response.json().get("result", [])
+            got_response = True
+            if candles:
+                candles.sort(key=lambda x: x["time"])
+                return candles
+        except (requests.RequestException, ValueError) as e:
+            last_error = e
+            print(f"Candle request failed for {symbol} at {base_url}:", e)
+    if got_response:
+        return []
+    raise RuntimeError(f"Unable to fetch candles for {symbol} from either Delta Exchange API") from last_error
 
 def is_strong_reversal_candle(c_open, c_high, c_low, c_close, direction):
     body = abs(c_close - c_open)
@@ -153,7 +170,20 @@ def handle_user_questions(status_summary):
         for u in updates:
             msg = u.get("message") or u.get("edited_message") or {}
             text = msg.get("text", "").lower()
-            if any(word in text for word in ("update", "status")):
+            if text.strip().startswith("/update"):
+                chat_id = str(msg.get("chat", {}).get("id", ""))
+                if chat_id:
+                    try:
+                        response = requests.post(
+                            send_url,
+                            data={"chat_id": chat_id, "text": status_summary},
+                            timeout=12,
+                        )
+                        print(f"Status response for {chat_id}: {response.status_code} {response.text}")
+                        response.raise_for_status()
+                    except Exception as e:
+                        print(f"Status send error for {chat_id}:", e)
+            elif any(word in text for word in ("update", "status")):
                 for cid in ALL_CHATS:
                     try:
                         response = requests.post(
@@ -181,9 +211,15 @@ def run_bot():
         symbol = cfg["symbol"]
         name = cfg["name"]
         
-        daily = get_candles(symbol, "1d", count=18)
-        m15 = get_candles(symbol, "15m", count=45)
+        try:
+            daily = get_candles(symbol, "1d", count=18)
+            m15 = get_candles(symbol, "15m", count=45)
+        except (requests.RequestException, RuntimeError, ValueError) as e:
+            print(f"Market data unavailable for {symbol}:", e)
+            status_lines.append(f"⚠️ {name} ({symbol}) live candle/setup unavailable: market data could not be fetched.\n")
+            continue
         if len(daily) < 5 or len(m15) < 20:
+            status_lines.append(f"⚠️ {name} ({symbol}) live candle/setup unavailable: market is closed or candle history is insufficient.\n")
             continue
         
         hist_win_rate = analyze_historical_iq(daily, cfg["target"])
@@ -199,6 +235,7 @@ def run_bot():
         rsi = calculate_rsi(closes)
         
         live_price = float(m15[-1]["close"])
+        live_candle = m15[-1]
         last_closed = m15[-2]
         c_open = float(last_closed["open"])
         c_high = float(last_closed["high"])
@@ -216,8 +253,9 @@ def run_bot():
         status_lines.append(
             f"🔹 {name} ({symbol}) | 15-Day Level IQ: {hist_win_rate}%\n"
             f"   • Live Price: {live_price} | RSI: {rsi}\n"
+            f"   • Live 15m Candle: O {float(live_candle['open'])} / H {float(live_candle['high'])} / L {float(live_candle['low'])} / C {live_price}\n"
             f"   • 1D High: {pdh} | 1D Low: {pdl}\n"
-            f"   • स्थिति: डेस्टिनेशन {nearest_lvl} अभी {nearest_dist} पॉइंट दूर है। कन्फर्मेशन मिलते ही अलर्ट करूँगा!\n"
+            f"   • Setup: Monitoring {nearest_lvl}; {nearest_dist} points away. Waiting for a confirmed reversal candle.\n"
         )
 
         for level_name, level in [("PDH", pdh), ("PDL", pdl)]:
