@@ -143,21 +143,32 @@ def is_strong_reversal_candle(c_open, c_high, c_low, c_close, direction):
 
 def handle_user_questions(status_summary):
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    send_url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
         res = requests.get(url, timeout=10).json()
         updates = res.get("result", [])
         if not updates:
             return
         last_update_id = updates[-1]["update_id"]
-        replied_chats = set()
         for u in updates:
-            msg = u.get("message", {})
+            msg = u.get("message") or u.get("edited_message") or {}
             text = msg.get("text", "").lower()
-            chat_id = str(msg.get("chat", {}).get("id", ""))
-            if chat_id and any(w in text for w in ["update", "status", "kya", "price", "hal", "hello", "hi", "start"]):
-                replied_chats.add(chat_id)
-        for cid in replied_chats:
-            send_text_all(status_summary, target_chat=cid)
+            if any(word in text for word in ("update", "status")):
+                for cid in ALL_CHATS:
+                    try:
+                        response = requests.post(
+                            send_url,
+                            data={"chat_id": cid, "text": status_summary},
+                            timeout=12,
+                        )
+                        print(f"Status response for {cid}: {response.status_code} {response.text}")
+                        response.raise_for_status()
+                    except Exception as e:
+                        print(f"Status send error for {cid}:", e)
+            elif u.get("message"):
+                chat_id = str(msg.get("chat", {}).get("id", ""))
+                if chat_id and any(word in text for word in ("kya", "price", "hal", "hello", "hi", "start")):
+                    send_text_all(status_summary, target_chat=chat_id)
         requests.get(url, params={"offset": last_update_id + 1}, timeout=10)
     except Exception as e:
         print("Update check error:", e)
