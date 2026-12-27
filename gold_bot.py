@@ -18,10 +18,13 @@ GROUP_CHAT_ID = os.environ.get("GROUP_CHAT_ID", "")
 ALL_CHATS = [chat_id for chat_id in (PERSONAL_CHAT_ID, GROUP_CHAT_ID) if chat_id]
 
 PAIRS = [
-    {"symbol": "XAUTUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0},
-    {"symbol": "PAXGUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0},
-    {"symbol": "ETHUSD",  "name": "ETHEREUM", "early_min": 5.0, "early_max": 15.0, "touch_buf": 4.0, "target": 20.0, "sl": 10.0, "min_candle": 8.0}
+    {"symbol": "XAUTUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0, "sweep_pts": 1.5, "breakout_pts": 4.0},
+    {"symbol": "PAXGUSD", "name": "GOLD",     "early_min": 2.5, "early_max": 6.5,  "touch_buf": 2.2, "target": 10.0, "sl": 5.0,  "min_candle": 5.0, "sweep_pts": 1.5, "breakout_pts": 4.0},
+    {"symbol": "ETHUSD",  "name": "ETHEREUM", "early_min": 5.0, "early_max": 15.0, "touch_buf": 4.0, "target": 20.0, "sl": 10.0, "min_candle": 8.0, "sweep_pts": 3.0, "breakout_pts": 8.0}
 ]
+
+ALERT_COOLDOWN_SECONDS = 15 * 60
+last_alert_times = {}
 
 def send_text_all(message, target_chat=None):
     if not TELEGRAM_TOKEN:
@@ -136,9 +139,36 @@ def calculate_rsi(closes, period=14):
     rs = avg_gain / avg_loss
     return round(100 - (100 / (1 + rs)), 2)
 
+def claim_alert_slot(symbol, level_name, alert_kind, now=None):
+    now = time.time() if now is None else now
+    key = (symbol, level_name, alert_kind)
+    if now - last_alert_times.get(key, float("-inf")) < ALERT_COOLDOWN_SECONDS:
+        return False
+    last_alert_times[key] = now
+    return True
+
+def get_live_level_alerts(level_name, level, candle, sweep_points, breakout_points):
+    candle_open = float(candle["open"])
+    candle_high = float(candle["high"])
+    candle_low = float(candle["low"])
+    candle_close = float(candle["close"])
+    alerts = []
+
+    if level_name == "PDH" and candle_open <= level and candle_high > level:
+        if candle_close <= level - sweep_points:
+            alerts.append("liquidity-sweep")
+        if candle_high >= level + breakout_points:
+            alerts.append("momentum-breakout")
+    elif level_name == "PDL" and candle_open >= level and candle_low < level:
+        if candle_close >= level + sweep_points:
+            alerts.append("liquidity-sweep")
+        if candle_low <= level - breakout_points:
+            alerts.append("momentum-breakdown")
+    return alerts
+
 def get_candles(symbol, resolution, count=45):
     now = int(time.time())
-    sec = 86400 if resolution == "1d" else 900
+    sec = 86400 if resolution == "1d" else 300 if resolution == "5m" else 900
     start = now - (count * sec * 2)
     params = {"resolution": resolution, "symbol": symbol, "start": start, "end": now}
     last_error = None
@@ -215,6 +245,7 @@ def run_bot():
         try:
             daily = get_candles(symbol, "1d", count=18)
             m15 = get_candles(symbol, "15m", count=45)
+            m5 = get_candles(symbol, "5m", count=45)
         except (requests.RequestException, RuntimeError, ValueError) as e:
             print(f"Market data unavailable for {symbol}:", e)
             status_lines.append(f"⚠️ {name} ({symbol}) live candle/setup unavailable: market data could not be fetched.\n")
@@ -238,10 +269,11 @@ def run_bot():
         live_price = float(m15[-1]["close"])
         live_candle = m15[-1]
         last_closed = m15[-2]
-        c_open = float(last_closed["open"])
-        c_high = float(last_closed["high"])
-        c_low = float(last_closed["low"])
-        c_close = float(last_closed["close"])
+        live_high = float(live_candle["high"])
+        live_low = float(live_candle["low"])
+        reversal_candles = [("15m", m15, last_closed)]
+        if len(m5) >= 2:
+            reversal_candles.insert(0, ("5m", m5, m5[-2]))
         
         day_iq = get_day_iq(day_name, name)
         buf = cfg["touch_buf"]
@@ -267,38 +299,76 @@ def run_bot():
                        f"Live: {live_price} | {level_name}: {level} (दूर: {dist}) | RSI: {rsi}\n"
                        f"📊 15-Day Level Reaction IQ: {hist_win_rate}%\n"
                        f"🧠 {day_iq}")
+                if claim_alert_slot(symbol, level_name, "early"):
+                    send_text_all(msg)
+
+            for alert_kind in get_live_level_alerts(
+                level_name, level, live_candle, cfg["sweep_pts"], cfg["breakout_pts"]
+            ):
+                if not claim_alert_slot(symbol, level_name, alert_kind):
+                    continue
+                if alert_kind == "liquidity-sweep" and level_name == "PDH":
+                    msg = (f"⚠️ LIVE LIQUIDITY SWEEP — {name} ({symbol})\n"
+                           f"Price broke above PDH {level} and fell back to {live_price} "
+                           f"({round(level - live_price, 2)} points below).\n"
+                           f"🧠 {day_iq}")
+                elif alert_kind == "liquidity-sweep":
+                    msg = (f"⚠️ LIVE LIQUIDITY SWEEP — {name} ({symbol})\n"
+                           f"Price broke below PDL {level} and bounced to {live_price} "
+                           f"({round(live_price - level, 2)} points above).\n"
+                           f"🧠 {day_iq}")
+                elif alert_kind == "momentum-breakout":
+                    msg = (f"🚀 LIVE MOMENTUM BREAKOUT — {name} ({symbol})\n"
+                           f"Current 15m candle reached {live_high}, "
+                           f"{round(live_high - level, 2)} points above PDH {level}.\n"
+                           f"🧠 {day_iq}")
+                else:
+                    msg = (f"🔻 LIVE MOMENTUM BREAKDOWN — {name} ({symbol})\n"
+                           f"Current 15m candle reached {live_low}, "
+                           f"{round(level - live_low, 2)} points below PDL {level}.\n"
+                           f"🧠 {day_iq}")
                 send_text_all(msg)
 
-            if c_open > level and c_low <= (level + buf) and c_close > level and rsi <= 60:
-                if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "BUY"):
-                    setup = "S/R FLIP SUPPORT BUY" if level_name == "PDH" else "PDL REVERSAL BUY"
-                    target = round(c_close + cfg["target"], 2)
-                    sl = round(c_low - cfg["sl"], 2)
-                    caption = (f"🟢 {setup} - {name} ({symbol})\n"
-                               f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
-                               f"🎯 Target: {target} | 🛑 SL: {sl}\n"
-                               f"🧠 {day_iq}")
-                    img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
-                    send_chart_all(img, caption)
+            for timeframe, candles, candle in reversal_candles:
+                c_open = float(candle["open"])
+                c_high = float(candle["high"])
+                c_low = float(candle["low"])
+                c_close = float(candle["close"])
 
-            elif c_open < level and c_high >= (level - buf) and c_close < level and rsi >= 40:
-                if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "SELL"):
-                    setup = "PDH REVERSAL SELL" if level_name == "PDH" else "S/R FLIP RESISTANCE SELL"
-                    target = round(c_close - cfg["target"], 2)
-                    sl = round(c_high + cfg["sl"], 2)
-                    caption = (f"🔴 {setup} - {name} ({symbol})\n"
-                               f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
-                               f"🎯 Target: {target} | 🛑 SL: {sl}\n"
-                               f"🧠 {day_iq}")
-                    img = generate_chart_image(m15, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
-                    send_chart_all(img, caption)
+                if c_open > level and c_low <= (level + buf) and c_close > level and rsi <= 60:
+                    if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "BUY"):
+                        setup = "S/R FLIP SUPPORT BUY" if level_name == "PDH" else "PDL REVERSAL BUY"
+                        target = round(c_close + cfg["target"], 2)
+                        sl = round(c_low - cfg["sl"], 2)
+                        caption = (f"🟢 {setup} ({timeframe} close) - {name} ({symbol})\n"
+                                   f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
+                                   f"🎯 Target: {target} | 🛑 SL: {sl}\n"
+                                   f"🧠 {day_iq}")
+                        if claim_alert_slot(symbol, level_name, "reversal"):
+                            img = generate_chart_image(candles, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
+                            send_chart_all(img, caption)
+
+                elif c_open < level and c_high >= (level - buf) and c_close < level and rsi >= 40:
+                    if is_strong_reversal_candle(c_open, c_high, c_low, c_close, "SELL"):
+                        setup = "PDH REVERSAL SELL" if level_name == "PDH" else "S/R FLIP RESISTANCE SELL"
+                        target = round(c_close - cfg["target"], 2)
+                        sl = round(c_high + cfg["sl"], 2)
+                        caption = (f"🔴 {setup} ({timeframe} close) - {name} ({symbol})\n"
+                                   f"Entry: {c_close} | RSI: {rsi} | Level IQ: {hist_win_rate}%\n"
+                                   f"🎯 Target: {target} | 🛑 SL: {sl}\n"
+                                   f"🧠 {day_iq}")
+                        if claim_alert_slot(symbol, level_name, "reversal"):
+                            img = generate_chart_image(candles, f"{name} ({symbol}) - {setup}", pdh, pdl, c_close, target, sl)
+                            send_chart_all(img, caption)
 
     status_lines.append("🤖 बॉट 24/7 लाइव है—सही कैंडल कन्फर्मेशन मिलते ही चार्ट स्क्रीनशॉट के साथ अलार्म बजेगा!")
     handle_user_questions("\n".join(status_lines))
 
 
 if __name__ == "__main__":
-    try:
-        run_bot()
-    except requests.RequestException as e:
-        print("Network error during bot run:", e)
+    for iteration in range(55):
+        try:
+            run_bot()
+        except requests.RequestException as e:
+            print(f"Network error during bot run {iteration + 1}/5:", e)
+        time.sleep(60)
