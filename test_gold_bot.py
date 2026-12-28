@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 import gold_bot
@@ -131,6 +132,35 @@ class DailyLevelAndPatternTests(unittest.TestCase):
         self.assertFalse(gold_bot.is_strong_breakout_close(weak_bull, "BUY"))
         self.assertTrue(gold_bot.is_strong_breakout_close(strong_bear, "SELL"))
 
+    def test_session_tags_and_spike_warning_use_ist(self):
+        london_open = datetime(2026, 12, 28, 8, 0, tzinfo=timezone.utc)
+        ny_spike = datetime(2026, 12, 28, 13, 30, tzinfo=timezone.utc)
+        outside_sessions = datetime(2026, 12, 28, 17, 0, tzinfo=timezone.utc)
+
+        self.assertIn("GOLDEN KILLZONE", gold_bot.session_context(london_open))
+        spike_context = gold_bot.session_context(ny_spike)
+        self.assertIn("GOLDEN KILLZONE", spike_context)
+        self.assertIn("7:00 PM NY Data Spike Window", spike_context)
+        self.assertEqual(gold_bot.session_context(outside_sessions), "")
+
+    def test_daily_tracker_counts_two_unique_setups_and_resets_by_ist_date(self):
+        gold_bot.daily_setup_date = None
+        gold_bot.daily_setup_count = 0
+        gold_bot.daily_setup_numbers = {}
+        first = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+        next_day_ist = datetime(2026, 12, 28, 19, 0, tzinfo=timezone.utc)
+
+        self.assertEqual(gold_bot.record_confirmed_setup("one", first), "🎯 Daily Setup #1 of 2")
+        self.assertEqual(gold_bot.record_confirmed_setup("one", first), "🎯 Daily Setup #1 of 2")
+        self.assertEqual(gold_bot.record_confirmed_setup("two", first), "🎯 Daily Setup #2 of 2")
+        self.assertIsNone(gold_bot.record_confirmed_setup("three", first))
+        self.assertFalse(gold_bot.daily_setup_available(first))
+        self.assertTrue(gold_bot.daily_setup_available(next_day_ist))
+        self.assertEqual(
+            gold_bot.record_confirmed_setup("next-day", next_day_ist),
+            "🎯 Daily Setup #1 of 2",
+        )
+
     def test_mentor_quotes_are_unique_rotating_two_line_insights(self):
         self.assertGreaterEqual(len(gold_bot.MENTOR_QUOTES), 25)
         self.assertEqual(len(set(gold_bot.MENTOR_QUOTES)), len(gold_bot.MENTOR_QUOTES))
@@ -165,6 +195,9 @@ class TouchRetestAlertTests(unittest.TestCase):
         gold_bot.level_states.clear()
         gold_bot.cooldown_map.clear()
         gold_bot.mentor_quote_index = 0
+        gold_bot.daily_setup_date = None
+        gold_bot.daily_setup_count = 0
+        gold_bot.daily_setup_numbers = {}
 
     def test_chart_alerts_cover_breakout_and_following_support_retest(self):
         current = {"1d": [], "5m": [], "15m": []}
@@ -213,8 +246,21 @@ class TouchRetestAlertTests(unittest.TestCase):
             gold_bot.run_bot()
             captions = [call.args[1] for call in send_chart.call_args_list]
             breakout_caption = next(caption for caption in captions if "BREAKOUT BUY" in caption)
+            setup_caption = next(
+                caption for caption in captions
+                if (
+                    "5-MIN LIMIT ORDER SETUP ALERT" in caption
+                    and "Exact Limit Entry Price: 100" in caption
+                )
+            )
+            self.assertIn("Order Action: BUY LIMIT", setup_caption)
+            self.assertIn("Exact Limit Entry Price: 100", setup_caption)
+            self.assertIn("Exact Target Price: 110 (+10.0 points)", setup_caption)
+            self.assertIn("Exact Stop-Loss Price: 95 (5.0 points beyond the level)", setup_caption)
             self.assertIn("BREAKOUT BUY", breakout_caption)
+            self.assertRegex(breakout_caption, r"🎯 Daily Setup #[12] of 2")
             self.assertIn("Pattern: Bullish Engulfing", breakout_caption)
+            self.assertIn("Pattern: Bullish Breakout Close", breakout_caption)
             self.assertIn("Buyers overwhelmed the previous candle's selling pressure.", breakout_caption)
             self.assertIn("Entry: 102.0 | Target: 112.0 | Stop Loss: 97.0", breakout_caption)
             self.assertTrue(any("BOUNCE BUY" in caption for caption in captions))

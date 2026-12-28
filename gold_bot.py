@@ -2,6 +2,7 @@ import requests
 import time
 import io
 import os
+from datetime import datetime, timedelta, timezone
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -27,6 +28,10 @@ last_closed_candle_times = {}
 level_states = {}
 mentor_quote_index = 0
 cooldown_map = {}
+IST = timezone(timedelta(hours=5, minutes=30))
+daily_setup_date = None
+daily_setup_count = 0
+daily_setup_numbers = {}
 
 
 def allowed(key, sec=900):
@@ -79,6 +84,58 @@ def next_mentor_quote():
 
 def with_mentor_quote(message):
     return f"{message.rstrip()}\n\n{next_mentor_quote()}"
+
+
+def ist_datetime(now=None):
+    if now is None:
+        return datetime.now(IST)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=IST)
+    return now.astimezone(IST)
+
+
+def session_context(now=None):
+    local_now = ist_datetime(now)
+    minutes = local_now.hour * 60 + local_now.minute
+    tags = []
+    if 13 * 60 + 30 <= minutes <= 16 * 60 + 30 or 18 * 60 + 30 <= minutes <= 21 * 60 + 30:
+        tags.append("🌟 GOLDEN KILLZONE (High-Probability 10-Pt Window)")
+    if 19 * 60 <= minutes < 19 * 60 + 15:
+        tags.append("⚠️ 7:00 PM NY Data Spike Window — wait for the 7:15 PM candle close before executing!")
+    return "\n".join(tags)
+
+
+def with_alert_context(message, now=None):
+    context = session_context(now)
+    if context:
+        message = f"{message.rstrip()}\n{context}"
+    return with_mentor_quote(message)
+
+
+def record_confirmed_setup(setup_key, now=None):
+    global daily_setup_date, daily_setup_count, daily_setup_numbers
+    today = ist_datetime(now).date()
+    if daily_setup_date != today:
+        daily_setup_date = today
+        daily_setup_count = 0
+        daily_setup_numbers = {}
+
+    if setup_key in daily_setup_numbers:
+        return f"🎯 Daily Setup #{daily_setup_numbers[setup_key]} of 2"
+    if daily_setup_count >= 2:
+        return None
+
+    daily_setup_count += 1
+    daily_setup_numbers[setup_key] = daily_setup_count
+    return f"🎯 Daily Setup #{daily_setup_count} of 2"
+
+
+def daily_setup_available(now=None):
+    return daily_setup_date != ist_datetime(now).date() or daily_setup_count < 2
+
+
+def format_price(price):
+    return f"{float(price):.8f}".rstrip("0").rstrip(".")
 
 
 def extract_daily_levels(daily_candles, current_price=None, lookback=10):
@@ -409,7 +466,7 @@ def handle_user_questions(status_summary):
                 try:
                     response = requests.post(
                         send_url,
-                        data={"chat_id": chat_id, "text": with_mentor_quote(status_summary)},
+                        data={"chat_id": chat_id, "text": with_alert_context(status_summary)},
                         timeout=12,
                     )
                     print(f"Status response for {chat_id}: {response.status_code} {response.text}")
@@ -463,33 +520,54 @@ def run_bot():
                 }
 
         for level_info in levels:
-            level = round(float(level_info["price"]), 2)
-            dist = round(abs(current_price - level), 2)
-            if 1.5 <= dist <= 5.0:
+            level = float(level_info["price"])
+            distance = abs(current_price - level)
+            dist = round(distance, 2)
+            if 1.5 <= distance <= 5.0 and daily_setup_available():
                 key = ("pre", symbol, round(level, 2))
                 if allowed(key, 900):
                     level_name = level_info["name"]
-                    if current_price > level:
-                        role = "SUPPORT"
-                        wait_hint = (
-                            "Abhi level ke neeche bounce ka saboot chahiye: 5m/15m candle "
-                            "lower rejection wick ke saath close kare ya level se clean bullish breakout close ho."
-                        )
-                    else:
-                        role = "RESISTANCE"
-                        wait_hint = (
-                            "Abhi level ke upar rejection ka saboot chahiye: 5m/15m candle "
-                            "upper rejection wick ke saath close kare ya level se clean bearish rejection ho."
-                        )
-                    pre_alert = (
-                        f"5-POINT PRE-ALERT: {name} ({symbol})\n"
-                        f"Live: {current_price} | {level_name}: {level}\n"
-                        f"Exact distance: {dist} points\n"
-                        f"Possible role: {role}\n"
-                        f"Abhi wait kyun: {wait_hint}\n"
-                        f"Seedha entry mat lo; 5m/15m confirmation candle ka close zaroor dekho."
+                    send_chart_all(
+                        generate_chart_image(
+                            m5,
+                            f"{name} ({symbol}) 5m - LIMIT ORDER SETUP",
+                            nearest_level(levels, level_states, symbol, current_price, "RESISTANCE"),
+                            nearest_level(levels, level_states, symbol, current_price, "SUPPORT"),
+                            level,
+                            (
+                                level + cfg["target"]
+                                if current_price > level
+                                else level - cfg["target"]
+                            ),
+                            (
+                                level - cfg["sl"]
+                                if current_price > level
+                                else level + cfg["sl"]
+                            ),
+                        ),
+                        with_alert_context(
+                            (
+                                f"5-MIN LIMIT ORDER SETUP ALERT: {name} ({symbol})\n"
+                                f"Live price: {format_price(current_price)} | "
+                                f"{level_name}: {format_price(level)}\n"
+                                f"Distance: {format_price(dist)} points\n"
+                                f"Order Action: {'BUY LIMIT' if current_price > level else 'SELL LIMIT'} "
+                                f"— {'Support / S-R Flip' if current_price > level else 'Resistance / S-R Flip'}\n"
+                                f"Exact Limit Entry Price: {format_price(level)}\n"
+                                f"Exact Target Price: {format_price(level + cfg['target'] if current_price > level else level - cfg['target'])} "
+                                f"({'+' if current_price > level else '-'}10.0 points)\n"
+                                f"Exact Stop-Loss Price: {format_price(level - cfg['sl'] if current_price > level else level + cfg['sl'])} "
+                                f"(5.0 points beyond the level)\n"
+                                f"5-minute prep: Price level ke {dist} points paas hai. "
+                                f"{'BUY LIMIT pehle se sirf tab plan/place karo jab support hold ho aur stop-loss set ho; '
+                                  'agar 5m candle level ke neeche close ho, order avoid/cancel karo. Safer option: '
+                                  '5m candle ka bullish rejection/close confirm hone ka wait karo.' if current_price > level else
+                                  'SELL LIMIT pehle se sirf tab plan/place karo jab resistance hold ho aur stop-loss set ho; '
+                                  'agar 5m candle level ke upar close ho, order avoid/cancel karo. Safer option: '
+                                  '5m candle ka bearish rejection/close confirm hone ka wait karo.'}"
+                            )
+                        ),
                     )
-                    send_text_all(with_mentor_quote(pre_alert))
 
         for timeframe, candles in (("5m", m5), ("15m", m15)):
             cursor_key = (symbol, timeframe)
@@ -527,6 +605,7 @@ def run_bot():
                     )
                     if role_signal in ("BREAKOUT BUY", "BREAKDOWN SELL"):
                         direction = "BUY" if role_signal.endswith("BUY") else "SELL"
+                        strong_close = is_strong_breakout_close(candle, direction)
                         direction_patterns = [
                             pattern for pattern in patterns
                             if (
@@ -535,10 +614,15 @@ def run_bot():
                                 else "Bearish" in pattern[0] or "Shooting Star" in pattern[0]
                             )
                         ]
-                        if not is_strong_breakout_close(candle, direction) and not direction_patterns:
+                        if not strong_close and not direction_patterns:
                             role_signal = None
                         else:
                             patterns = direction_patterns
+                            if strong_close:
+                                patterns.append((
+                                    "Bullish Breakout Close" if direction == "BUY" else "Bearish Breakout Close",
+                                    "The candle closed decisively beyond the level, showing follow-through rather than an intrabar spike.",
+                                ))
                     if role_signal is None:
                         role_patterns = (
                             ("Bullish", "Hammer") if state["role"] == "SUPPORT"
@@ -596,7 +680,18 @@ def run_bot():
                         caption += "\n" + "\n".join(pattern_lines)
                     if target is not None:
                         caption += f"\nEntry: {entry} | Target: {target} | Stop Loss: {sl}"
-                    caption = with_mentor_quote(caption)
+                    if is_buy or is_sell:
+                        setup_key = (
+                            symbol,
+                            round(level, 8),
+                            "BUY" if is_buy else "SELL",
+                            int(candle["time"]) // 900,
+                        )
+                        setup_label = record_confirmed_setup(setup_key)
+                        if setup_label is None:
+                            continue
+                        caption += f"\n{setup_label}"
+                    caption = with_alert_context(caption)
                     image = generate_chart_image(
                         candles,
                         f"{name} ({symbol}) {timeframe} - {alert_title}",
