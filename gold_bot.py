@@ -81,8 +81,8 @@ def with_mentor_quote(message):
     return f"{message.rstrip()}\n\n{next_mentor_quote()}"
 
 
-def extract_daily_levels(daily_candles, current_price=None, lookback=14):
-    """Return yesterday, second previous, swing, and 14-day levels."""
+def extract_daily_levels(daily_candles, current_price=None, lookback=10):
+    """Return levels from the latest ten completed daily candles."""
     candles = daily_candles[-lookback:]
     if not candles:
         return []
@@ -113,8 +113,8 @@ def extract_daily_levels(daily_candles, current_price=None, lookback=14):
         if low <= float(previous["low"]) and low <= float(following["low"]):
             add_level(low, "1D swing low")
 
-    add_level(max(float(candle["high"]) for candle in candles), "14D high")
-    add_level(min(float(candle["low"]) for candle in candles), "14D low")
+    add_level(max(float(candle["high"]) for candle in candles), "10D high")
+    add_level(min(float(candle["low"]) for candle in candles), "10D low")
 
     if current_price is not None:
         highs = sorted({float(candle["high"]) for candle in candles})
@@ -209,6 +209,20 @@ def get_candlestick_patterns(previous_candle, candle):
                 "Persistent selling conviction carried price near the candle low.",
             ))
     return patterns
+
+
+def is_strong_breakout_close(candle, direction):
+    open_price = float(candle["open"])
+    high = float(candle["high"])
+    low = float(candle["low"])
+    close = float(candle["close"])
+    candle_range = high - low
+    if candle_range <= 0:
+        return False
+    body_ratio = abs(close - open_price) / candle_range
+    if direction == "BUY":
+        return close > open_price and body_ratio >= 0.6 and high - close <= candle_range * 0.2
+    return close < open_price and body_ratio >= 0.6 and close - low <= candle_range * 0.2
 
 
 def get_role_level_signal(level, previous_candle, candle, state):
@@ -414,7 +428,7 @@ def run_bot():
         name = cfg["name"]
 
         try:
-            daily = get_candles(symbol, "1d", count=18)
+            daily = get_candles(symbol, "1d", count=11)
             m15 = get_candles(symbol, "15m", count=45)
             m5 = get_candles(symbol, "5m", count=45)
         except (requests.RequestException, RuntimeError, ValueError) as e:
@@ -425,9 +439,9 @@ def run_bot():
             status_lines.append(f"⚠️ {name} ({symbol}): candle history is insufficient for touch alerts.\n")
             continue
 
-        daily_closed = daily[:-1]
-        current_price = float(m5[-2]["close"])
-        levels = extract_daily_levels(daily_closed, current_price=current_price)
+        daily_closed = daily[:-1][-10:]
+        current_price = float(m5[-1]["close"])
+        levels = extract_daily_levels(daily_closed, current_price=current_price, lookback=10)
         if not levels:
             status_lines.append(f"⚠️ {name} ({symbol}): no 1D levels could be extracted.\n")
             continue
@@ -511,9 +525,38 @@ def run_bot():
                         if touched
                         else []
                     )
-                    if role_signal is None and touch_signal is None and not patterns:
-                        continue
+                    if role_signal in ("BREAKOUT BUY", "BREAKDOWN SELL"):
+                        direction = "BUY" if role_signal.endswith("BUY") else "SELL"
+                        direction_patterns = [
+                            pattern for pattern in patterns
+                            if (
+                                "Bullish" in pattern[0] or "Hammer" in pattern[0]
+                                if direction == "BUY"
+                                else "Bearish" in pattern[0] or "Shooting Star" in pattern[0]
+                            )
+                        ]
+                        if not is_strong_breakout_close(candle, direction) and not direction_patterns:
+                            role_signal = None
+                        else:
+                            patterns = direction_patterns
                     if role_signal is None:
+                        role_patterns = (
+                            ("Bullish", "Hammer") if state["role"] == "SUPPORT"
+                            else ("Bearish", "Shooting Star")
+                        )
+                        matching_patterns = [
+                            pattern for pattern in patterns
+                            if any(name in pattern[0] for name in role_patterns)
+                        ]
+                        if not matching_patterns:
+                            continue
+                        patterns = matching_patterns
+                        touch_signal = (
+                            "BOUNCE BUY" if state["role"] == "SUPPORT"
+                            else "REJECTION SELL"
+                        )
+                    signal = role_signal or touch_signal
+                    if signal is None:
                         continue
 
                     candle_key = (symbol, timeframe, round(level, 8), candle["time"])
@@ -525,7 +568,6 @@ def run_bot():
                     touch_counts[count_key] = touch_counts.get(count_key, 0) + 1
                     touch_number = touch_counts[count_key]
                     touch_label = "FIRST TOUCH" if touch_number == 1 else f"RETEST #{touch_number}"
-                    signal = role_signal or touch_signal
                     pattern_lines = [
                         f"Pattern: {pattern_name} — {psychology}"
                         for pattern_name, psychology in patterns
@@ -535,21 +577,14 @@ def run_bot():
                     candle_high = float(candle["high"])
                     candle_low = float(candle["low"])
                     candle_close = float(candle["close"])
-                    pattern_buy = any(
-                        "Bullish" in pattern_name or "Hammer" in pattern_name
-                        for pattern_name, _ in patterns
+                    is_buy = signal.endswith("BUY")
+                    is_sell = signal.endswith("SELL")
+                    entry = candle_close
+                    target = round(entry + cfg["target"], 2) if is_buy else (
+                        round(entry - cfg["target"], 2) if is_sell else None
                     )
-                    pattern_sell = any(
-                        "Bearish" in pattern_name or "Shooting Star" in pattern_name
-                        for pattern_name, _ in patterns
-                    )
-                    is_buy = (signal or "").endswith("BUY") or (signal is None and pattern_buy)
-                    is_sell = (signal or "").endswith("SELL") or (signal is None and pattern_sell)
-                    target = round(candle_close + cfg["target"], 2) if is_buy else (
-                        round(candle_close - cfg["target"], 2) if is_sell else None
-                    )
-                    sl = round(candle_low - cfg["sl"], 2) if is_buy else (
-                        round(candle_high + cfg["sl"], 2) if is_sell else None
+                    sl = round(entry - cfg["sl"], 2) if is_buy else (
+                        round(entry + cfg["sl"], 2) if is_sell else None
                     )
                     caption = (
                         f"{alert_title} — {touch_label} ({timeframe})\n"
@@ -560,7 +595,7 @@ def run_bot():
                     if pattern_lines:
                         caption += "\n" + "\n".join(pattern_lines)
                     if target is not None:
-                        caption += f"\nTarget: {target} | Stop: {sl}"
+                        caption += f"\nEntry: {entry} | Target: {target} | Stop Loss: {sl}"
                     caption = with_mentor_quote(caption)
                     image = generate_chart_image(
                         candles,

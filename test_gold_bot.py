@@ -52,17 +52,17 @@ class LevelTouchSignalTests(unittest.TestCase):
 
 
 class DailyLevelAndPatternTests(unittest.TestCase):
-    def test_daily_levels_use_only_the_latest_fourteen_candles(self):
+    def test_daily_levels_use_only_the_latest_ten_candles(self):
         daily = [
             candle(index, 95, 999 if index == 0 else 100 + index, 80 + index, 95)
-            for index in range(15)
+            for index in range(11)
         ]
 
         levels = gold_bot.extract_daily_levels(daily, current_price=107)
         prices = [level["price"] for level in levels]
 
-        self.assertIn(114, prices)
-        self.assertIn(81, prices)
+        self.assertIn(110, prices)
+        self.assertIn(89, prices)
         self.assertNotIn(999, prices)
 
     def test_role_reversal_alerts_breakout_then_support_retest(self):
@@ -122,6 +122,15 @@ class DailyLevelAndPatternTests(unittest.TestCase):
             name for name, _ in gold_bot.get_candlestick_patterns(previous_bullish, bearish_marubozu)
         ])
 
+    def test_strong_breakout_close_requires_directional_body_and_close_near_extreme(self):
+        strong_bull = candle(2, 100, 105, 99, 104.5)
+        weak_bull = candle(3, 100, 105, 99, 102)
+        strong_bear = candle(4, 104, 105, 99, 99.5)
+
+        self.assertTrue(gold_bot.is_strong_breakout_close(strong_bull, "BUY"))
+        self.assertFalse(gold_bot.is_strong_breakout_close(weak_bull, "BUY"))
+        self.assertTrue(gold_bot.is_strong_breakout_close(strong_bear, "SELL"))
+
     def test_mentor_quotes_are_unique_rotating_two_line_insights(self):
         self.assertGreaterEqual(len(gold_bot.MENTOR_QUOTES), 25)
         self.assertEqual(len(set(gold_bot.MENTOR_QUOTES)), len(gold_bot.MENTOR_QUOTES))
@@ -154,6 +163,7 @@ class TouchRetestAlertTests(unittest.TestCase):
         gold_bot.touch_counts.clear()
         gold_bot.last_closed_candle_times.clear()
         gold_bot.level_states.clear()
+        gold_bot.cooldown_map.clear()
         gold_bot.mentor_quote_index = 0
 
     def test_chart_alerts_cover_breakout_and_following_support_retest(self):
@@ -201,17 +211,19 @@ class TouchRetestAlertTests(unittest.TestCase):
             patch.object(gold_bot, "handle_user_questions"),
         ):
             gold_bot.run_bot()
-            self.assertEqual(send_chart.call_count, 1)
-            breakout_caption = send_chart.call_args.args[1]
+            captions = [call.args[1] for call in send_chart.call_args_list]
+            breakout_caption = next(caption for caption in captions if "BREAKOUT BUY" in caption)
             self.assertIn("BREAKOUT BUY", breakout_caption)
             self.assertIn("Pattern: Bullish Engulfing", breakout_caption)
             self.assertIn("Buyers overwhelmed the previous candle's selling pressure.", breakout_caption)
+            self.assertIn("Entry: 102.0 | Target: 112.0 | Stop Loss: 97.0", breakout_caption)
+            self.assertTrue(any("BOUNCE BUY" in caption for caption in captions))
             self.assertEqual(len(breakout_caption.splitlines()[-2:]), 2)
 
             add_retest_candles()
             gold_bot.run_bot()
             captions = [call.args[1] for call in send_chart.call_args_list]
-            self.assertGreaterEqual(send_chart.call_count, 2)
+            self.assertGreaterEqual(send_chart.call_count, 3)
             self.assertEqual(sum("S/R FLIP SUPPORT BUY" in caption for caption in captions), 1)
             self.assertTrue(all(len(caption.splitlines()[-2:]) == 2 for caption in captions))
 
