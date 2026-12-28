@@ -1,7 +1,10 @@
 import io
 import json
 import os
+import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import matplotlib
 matplotlib.use("Agg")
@@ -25,6 +28,7 @@ PAIRS = [
 COOLDOWN_SECONDS = 15 * 60
 POLL_INTERVAL_SECONDS = 60
 RUN_DURATION_SECONDS = 58 * 60
+TELEGRAM_POLL_TIMEOUT_SECONDS = 5
 COOLDOWN_FILE = os.environ.get(
     "ALERT_COOLDOWN_FILE",
     os.path.join(os.path.dirname(__file__), ".alert_cooldowns.json"),
@@ -114,6 +118,152 @@ def get_live_price(symbol):
             last_error = error
             print(f"Ticker request failed for {symbol} at {ticker_url}:", error)
     raise RuntimeError(f"Unable to fetch live price for {symbol} from either Delta Exchange API") from last_error
+
+
+def fetch_market_summary(pair, daily_future, price_future):
+    daily = daily_future.result()
+    current_price = price_future.result()
+    if len(daily) < 3:
+        raise RuntimeError(f"Insufficient daily candle history for {pair['symbol']}")
+
+    levels = extract_daily_levels(daily[:-1])
+    if not levels:
+        raise RuntimeError(f"Daily high/low levels unavailable for {pair['symbol']}")
+
+    levels_by_name = {level["name"]: level["price"] for level in levels}
+    nearest = min(levels, key=lambda level: abs(current_price - level["price"]))
+    distance = abs(current_price - nearest["price"])
+    return (
+        f"{pair['name']} ({pair['symbol']})\n"
+        f"Live price: {format_price(current_price)}\n"
+        f"1D High: {format_price(levels_by_name['1D High'])}"
+        f" | 1D Low: {format_price(levels_by_name['1D Low'])}\n"
+        f"2D High: {format_price(levels_by_name['2D High'])}"
+        f" | 2D Low: {format_price(levels_by_name['2D Low'])}\n"
+        f"Nearest: {nearest['name']} {format_price(nearest['price'])} "
+        f"({format_price(distance)} points away)"
+    )
+
+
+def build_update_reply():
+    summaries = {}
+    with ThreadPoolExecutor(max_workers=len(PAIRS) * 2) as executor:
+        futures = {
+            pair["symbol"]: (
+                pair,
+                executor.submit(get_candles, pair["symbol"], "1d", count=4),
+                executor.submit(get_live_price, pair["symbol"]),
+            )
+            for pair in PAIRS
+        }
+        for symbol, (pair, daily_future, price_future) in futures.items():
+            try:
+                summaries[symbol] = fetch_market_summary(pair, daily_future, price_future)
+            except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as error:
+                print(f"Unable to build update for {symbol}:", error)
+                summaries[symbol] = f"{pair['name']} ({symbol}): market data unavailable."
+
+    return (
+        "\n\n".join(summaries[pair["symbol"]] for pair in PAIRS)
+        + "\n\nYaad rakho: Sabr aur discipline se hi trading mein consistency aati hai.\n"
+        + "Stay patient, manage risk, and let your plan guide every decision."
+    )
+
+
+def is_update_command(message):
+    if not isinstance(message, dict):
+        return False
+    text = message.get("text")
+    if not isinstance(text, str):
+        return False
+    command = text.strip().split(maxsplit=1)[0] if text.strip() else ""
+    return command.lower() == "#update" or bool(
+        re.fullmatch(r"/update(?:@[a-z0-9_]+)?", command, re.IGNORECASE)
+    )
+
+
+def send_telegram_message(chat_id, text):
+    url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    try:
+        response = requests.post(
+            url,
+            data={"chat_id": chat_id, "text": text},
+            timeout=20,
+        )
+        if not response.ok:
+            print(f"Message error for {chat_id}: {response.status_code} {response.text}")
+            return False
+        return True
+    except requests.RequestException as error:
+        print(f"Message error for {chat_id}:", error)
+        return False
+
+
+def handle_telegram_message(message):
+    if not is_update_command(message):
+        return
+    chat = message.get("chat")
+    if not isinstance(chat, dict) or chat.get("id") is None:
+        return
+    chat_id = str(chat["id"])
+    if chat_id not in ALL_CHATS:
+        return
+    send_telegram_message(chat_id, build_update_reply())
+
+
+def poll_telegram_updates(stop_event):
+    if not TELEGRAM_TOKEN:
+        print("Telegram bot token is not configured; command polling is disabled")
+        return
+    if not ALL_CHATS:
+        print("No Telegram chat IDs are configured; command polling is disabled")
+        return
+
+    url = "https://" + f"api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    offset = None
+    while not stop_event.is_set():
+        params = {"timeout": TELEGRAM_POLL_TIMEOUT_SECONDS, "allowed_updates": '["message"]'}
+        if offset is not None:
+            params["offset"] = offset
+        try:
+            response = requests.get(url, params=params, timeout=TELEGRAM_POLL_TIMEOUT_SECONDS + 3)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                print("Telegram update polling returned an invalid response:", payload)
+                stop_event.wait(1)
+                continue
+        except (requests.RequestException, ValueError) as error:
+            print("Telegram update polling failed:", error)
+            stop_event.wait(1)
+            continue
+
+        updates = payload.get("result", [])
+        if not isinstance(updates, list):
+            print("Telegram update polling returned an invalid result:", updates)
+            stop_event.wait(1)
+            continue
+        for update in updates:
+            if not isinstance(update, dict):
+                continue
+            update_id = update.get("update_id")
+            if isinstance(update_id, int):
+                offset = update_id + 1
+            try:
+                handle_telegram_message(update.get("message"))
+            except (requests.RequestException, RuntimeError, ValueError, KeyError, TypeError) as error:
+                print("Unable to process Telegram update:", error)
+
+
+def start_telegram_polling(stop_event):
+    thread = threading.Thread(
+        target=poll_telegram_updates,
+        args=(stop_event,),
+        daemon=True,
+        name="telegram-update-poller",
+    )
+    thread.start()
+    return thread
 
 
 def send_chart_all(image_buf, caption):
@@ -237,15 +387,21 @@ def check_pair(pair):
 def run_bot():
     load_cooldowns()
     end_time = time.monotonic() + RUN_DURATION_SECONDS
-    while time.monotonic() < end_time:
-        cycle_start = time.monotonic()
-        for pair in PAIRS:
-            check_pair(pair)
-        remaining = end_time - time.monotonic()
-        if remaining <= 0:
-            break
-        cycle_duration = time.monotonic() - cycle_start
-        time.sleep(min(max(0, POLL_INTERVAL_SECONDS - cycle_duration), remaining))
+    stop_event = threading.Event()
+    telegram_thread = start_telegram_polling(stop_event)
+    try:
+        while time.monotonic() < end_time:
+            cycle_start = time.monotonic()
+            for pair in PAIRS:
+                check_pair(pair)
+            remaining = end_time - time.monotonic()
+            if remaining <= 0:
+                break
+            cycle_duration = time.monotonic() - cycle_start
+            time.sleep(min(max(0, POLL_INTERVAL_SECONDS - cycle_duration), remaining))
+    finally:
+        stop_event.set()
+        telegram_thread.join(timeout=TELEGRAM_POLL_TIMEOUT_SECONDS + 3)
 
 
 if __name__ == "__main__":

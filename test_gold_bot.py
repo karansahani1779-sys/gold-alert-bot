@@ -115,6 +115,45 @@ class AlertTests(unittest.TestCase):
                 gold_bot.check_pair({"symbol": "XAUTUSD", "name": "GOLD"})
             self.assertEqual(send_chart.call_count, 2)
 
+    def test_update_command_replies_in_the_originating_configured_chat(self):
+        daily = [
+            candle(1, 80, 90, 70, 85),
+            candle(2, 85, 100, 75, 95),
+            candle(3, 95, 110, 80, 105),
+            candle(4, 105, 120, 100, 115),
+        ]
+        with (
+            patch.object(gold_bot, "ALL_CHATS", ["personal", "-100group"]),
+            patch.object(gold_bot, "get_candles", return_value=daily),
+            patch.object(
+                gold_bot,
+                "get_live_price",
+                side_effect={"XAUTUSD": 108.5, "ETHUSD": 82.0}.get,
+            ),
+            patch.object(gold_bot, "TELEGRAM_TOKEN", "test-token"),
+            patch.object(gold_bot.requests, "post", return_value=Mock(ok=True)) as post,
+        ):
+            gold_bot.handle_telegram_message(
+                {"text": "/update@GoldBot", "chat": {"id": "-100group"}}
+            )
+
+        self.assertEqual(post.call_args.kwargs["data"]["chat_id"], "-100group")
+        text = post.call_args.kwargs["data"]["text"]
+        self.assertIn("GOLD (XAUTUSD)\nLive price: 108.5", text)
+        self.assertIn("1D High: 110 | 1D Low: 80", text)
+        self.assertIn("2D High: 100 | 2D Low: 75", text)
+        self.assertIn("Nearest: 1D High 110 (1.5 points away)", text)
+        self.assertIn("ETHEREUM (ETHUSD)\nLive price: 82", text)
+        self.assertIn("Yaad rakho:", text)
+        self.assertIn("Stay patient,", text)
+
+    def test_update_aliases_and_ignores_non_commands(self):
+        self.assertTrue(gold_bot.is_update_command({"text": "#update"}))
+        self.assertTrue(gold_bot.is_update_command({"text": "/update"}))
+        self.assertTrue(gold_bot.is_update_command({"text": "/update@GoldBot"}))
+        self.assertFalse(gold_bot.is_update_command({"text": "please update"}))
+        self.assertFalse(gold_bot.is_update_command({"text": "/updater"}))
+
     def test_price_outside_threshold_does_not_alert(self):
         daily = [
             candle(1, 80, 90, 70, 85),
@@ -145,6 +184,7 @@ class AlertTests(unittest.TestCase):
             patch.object(gold_bot, "RUN_DURATION_SECONDS", 125),
             patch.object(gold_bot, "load_cooldowns"),
             patch.object(gold_bot, "check_pair", side_effect=lambda pair: run_calls.append(pair)),
+            patch.object(gold_bot, "start_telegram_polling", return_value=Mock()),
             patch.object(gold_bot.time, "monotonic", side_effect=lambda: clock[0]),
             patch.object(gold_bot.time, "sleep", side_effect=sleep) as sleep_mock,
         ):
