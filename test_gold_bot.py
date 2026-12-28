@@ -62,6 +62,25 @@ class AlertTests(unittest.TestCase):
     def tearDown(self):
         os.unlink(self.cooldown_file.name)
 
+    def test_chat_ids_use_secret_names_and_fallbacks(self):
+        with patch.dict(
+            os.environ,
+            {"PERSONAL_CHAT_ID": "", "GROUP_CHAT_ID": ""},
+        ):
+            self.assertEqual(
+                gold_bot.get_configured_chat_ids(),
+                ("8417082908", "-5600531740"),
+            )
+
+        with patch.dict(
+            os.environ,
+            {"PERSONAL_CHAT_ID": "personal-secret", "GROUP_CHAT_ID": "group-secret"},
+        ):
+            self.assertEqual(
+                gold_bot.get_configured_chat_ids(),
+                ("personal-secret", "group-secret"),
+            )
+
     def test_chart_is_sent_to_both_configured_chats(self):
         response = Mock(ok=True)
         with (
@@ -146,6 +165,29 @@ class AlertTests(unittest.TestCase):
         self.assertIn("ETHEREUM (ETHUSD)\nLive price: 82", text)
         self.assertIn("Yaad rakho:", text)
         self.assertIn("Stay patient,", text)
+
+    def test_update_commands_reply_immediately_in_both_chats(self):
+        commands = ("#update", "/update")
+        chats = ("personal", "-5600531740")
+        with (
+            patch.object(gold_bot, "ALL_CHATS", list(chats)),
+            patch.object(gold_bot, "build_update_reply", return_value="market update"),
+            patch.object(gold_bot, "send_telegram_message") as send_message,
+        ):
+            for chat_id in chats:
+                for command in commands:
+                    gold_bot.handle_telegram_message(
+                        {"text": command, "chat": {"id": chat_id}}
+                    )
+
+        self.assertEqual(
+            send_message.call_args_list,
+            [
+                unittest.mock.call(chat_id, "market update")
+                for chat_id in chats
+                for _ in commands
+            ],
+        )
 
     def test_update_aliases_and_ignores_non_commands(self):
         self.assertTrue(gold_bot.is_update_command({"text": "#update"}))

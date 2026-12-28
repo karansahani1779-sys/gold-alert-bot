@@ -17,8 +17,16 @@ BASE_URLS = [
     "https://" + "api.india.delta.exchange/v2/history/candles",
 ]
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-PERSONAL_CHAT_ID = os.environ.get("PERSONAL_CHAT_ID", "")
-GROUP_CHAT_ID = os.environ.get("GROUP_CHAT_ID", "")
+
+
+def get_configured_chat_ids():
+    return (
+        os.environ.get("PERSONAL_CHAT_ID") or "8417082908",
+        os.environ.get("GROUP_CHAT_ID") or "-5600531740",
+    )
+
+
+PERSONAL_CHAT_ID, GROUP_CHAT_ID = get_configured_chat_ids()
 ALL_CHATS = [chat_id for chat_id in (PERSONAL_CHAT_ID, GROUP_CHAT_ID) if chat_id]
 
 PAIRS = [
