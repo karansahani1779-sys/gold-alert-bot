@@ -1,10 +1,14 @@
 # gold-alert-bot
 
-## Trading alerts
+## Price alerts
 
-The bot monitors XAUTUSD (GOLD) and ETHUSD (ETHEREUM), sending chart-backed limit-order setup alerts when price is 1.5–5.0 points from daily highs/lows. Setups use a 10-point target and a 5-point stop beyond the level, with IST London/NY session tags and a two-confirmed-setup daily cap. On closed 5m and 15m candles, breakouts/breakdowns change a level's live role and later retests can alert as the new support or resistance. Pattern detection includes Hammer/Pin Bar, Shooting Star, Engulfing, Breakout Close, and strong Marubozu with a short market-psychology explanation. Alerts and `/update` replies end with rotating two-line Hinglish/English discipline quotes.
+The bot checks XAUTUSD (GOLD) and ETHUSD (ETHEREUM) every minute. It sends a
+Telegram chart screenshot and live price when price touches or comes within
+1.5 points of the previous day's or the day before's high or low. Each level has
+a 15-minute cooldown shared across queued workflow runs.
 
-These are rule-based technical alerts, not guaranteed predictions or financial advice.
+Each workflow run monitors prices for 58 minutes. The scheduled workflow starts
+every five minutes and keeps its non-cancelling concurrency queue.
 
 ## GitHub Actions setup
 
