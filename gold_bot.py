@@ -527,6 +527,16 @@ def run_bot():
                 key = ("pre", symbol, round(level, 2))
                 if allowed(key, 900):
                     level_name = level_info["name"]
+                    prep_guidance = (
+                        "BUY LIMIT pehle se sirf tab plan/place karo jab support hold ho aur stop-loss set ho; "
+                        "agar 5m candle level ke neeche close ho, order avoid/cancel karo. Safer option: "
+                        "5m candle ka bullish rejection/close confirm hone ka wait karo."
+                        if current_price > level
+                        else
+                        "SELL LIMIT pehle se sirf tab plan/place karo jab resistance hold ho aur stop-loss set ho; "
+                        "agar 5m candle level ke upar close ho, order avoid/cancel karo. Safer option: "
+                        "5m candle ka bearish rejection/close confirm hone ka wait karo."
+                    )
                     send_chart_all(
                         generate_chart_image(
                             m5,
@@ -559,12 +569,7 @@ def run_bot():
                                 f"Exact Stop-Loss Price: {format_price(level - cfg['sl'] if current_price > level else level + cfg['sl'])} "
                                 f"(5.0 points beyond the level)\n"
                                 f"5-minute prep: Price level ke {dist} points paas hai. "
-                                f"{'BUY LIMIT pehle se sirf tab plan/place karo jab support hold ho aur stop-loss set ho; '
-                                  'agar 5m candle level ke neeche close ho, order avoid/cancel karo. Safer option: '
-                                  '5m candle ka bullish rejection/close confirm hone ka wait karo.' if current_price > level else
-                                  'SELL LIMIT pehle se sirf tab plan/place karo jab resistance hold ho aur stop-loss set ho; '
-                                  'agar 5m candle level ke upar close ho, order avoid/cancel karo. Safer option: '
-                                  '5m candle ka bearish rejection/close confirm hone ka wait karo.'}"
+                                f"{prep_guidance}"
                             )
                         ),
                     )
